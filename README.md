@@ -62,6 +62,7 @@ uv run --frozen zarya
 - [Архитектура и границы данных](docs/architecture.md)
 - [Проверка перед публикацией](docs/privacy.md)
 - [Эксплуатация, тесты и резервные копии](docs/operations.md)
+- [Уведомления и подтверждения VPN Switcher](docs/operations.md#связь-с-vpn-switcher)
 - [CodeGraph и работа агентов с кодом](docs/codegraph.md)
 - [Модели и уровни reasoning агентов разработки](config/codex-agent-models.toml)
 - [Графовый подбор контекста и теневое сравнение](docs/memory-retrieval.md)

@@ -49,6 +49,7 @@ from zarya.source_material import (
 from zarya.source_material import accepted as accepted_source
 from zarya.source_material import valid as source_valid
 from zarya.telegram_content import forwarded
+from zarya.vpn_bridge import CALLBACK, VpnBridge
 
 
 def stamp() -> str:
@@ -373,9 +374,16 @@ class TelegramStore:
                 (stamp(), "migrated" if subject == old_id else "unknown", bot_id, subject),
             )
 
-    async def ingest(self, bot_id: str, username: str, updates: list[dict[str, Any]]) -> None:
+    async def ingest(
+        self,
+        bot_id: str,
+        username: str,
+        updates: list[dict[str, Any]],
+        vpn: VpnBridge | None = None,
+    ) -> list[tuple[str, str]]:
+        answers: list[tuple[str, str]] = []
         if not updates:
-            return
+            return answers
         async with self.gate, self.db.transaction() as conn:
             for update in updates:
                 update_id = int(update["update_id"])
@@ -386,6 +394,14 @@ class TelegramStore:
                     (bot_id, update_id, stamp()),
                 )
                 if cursor.rowcount != 1:
+                    continue
+                query = update.get("callback_query")
+                if vpn and query and str(query.get("data", "")).startswith(CALLBACK):
+                    answers.append((str(query["id"]), await vpn.callback(conn, bot_id, query)))
+                    continue
+                incoming = update.get("message")
+                if vpn and incoming and incoming.get("text") in {"/vpn", f"/vpn@{username}"}:
+                    await vpn.status(conn, bot_id, incoming, update_id)
                     continue
                 event_id = cursor.lastrowid
                 member = update.get("my_chat_member")
@@ -855,6 +871,7 @@ class TelegramStore:
                 "next_offset=excluded.next_offset,last_received=excluded.last_received",
                 (bot_id, max(int(item["update_id"]) for item in updates) + 1, time.time()),
             )
+        return answers
 
     async def process_one(self, bot_id: str) -> bool:
         async with self.gate, self.db.transaction() as conn:

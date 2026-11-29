@@ -2,6 +2,7 @@ import asyncio
 import hmac
 import json
 import logging
+import re
 import sqlite3
 import time
 from collections import deque
@@ -14,6 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from filelock import FileLock
+from pydantic import ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.types import ASGIApp
 
@@ -61,6 +63,8 @@ from zarya.research_fetch import Fetcher
 from zarya.security import Sessions, bootstrap_token, hash_password, verify_password
 from zarya.telegram_runtime import TelegramRuntime, Transport
 from zarya.telegram_store import TelegramStore
+from zarya.vpn_bridge import NAME, ExchangeConflict, VpnBridge
+from zarya.vpn_bridge import PATH as VPN_PATH
 
 COOKIE = "zarya_session"
 PROMPT_EDITOR_PATH = "/api/configuration/prompts"
@@ -68,11 +72,14 @@ logger = logging.getLogger(__name__)
 
 
 class LocalBoundary(BaseHTTPMiddleware):
-    def __init__(self, app: ASGIApp, config: Config):
+    def __init__(self, app: ASGIApp, config: Config, vpn: VpnBridge | None = None):
         super().__init__(app)
         self.config = config
+        self.vpn = vpn
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        if self.vpn and request.method == "POST" and request.url.path == VPN_PATH:
+            return await self.vpn_exchange(request)
         host = request.headers.get("host", "")
         if f"http://{host}" not in self.config.origins:
             return JSONResponse({"detail": "Недопустимый адрес панели"}, status_code=400)
@@ -106,6 +113,30 @@ class LocalBoundary(BaseHTTPMiddleware):
         )
         return response
 
+    async def vpn_exchange(self, request: Request) -> Response:
+        assert self.vpn is not None
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if request.headers.get("origin") is not None or not self.vpn.authorize(
+            request.headers.get("authorization", "")
+        ):
+            return JSONResponse({"detail": "unauthorized"}, status_code=401, headers=headers)
+        if request.headers.get("content-type", "").split(";")[0] != "application/json":
+            return JSONResponse({"detail": "expected JSON"}, status_code=415, headers=headers)
+        body = bytearray()
+        async for part in request.stream():
+            if len(body) + len(part) > 32768:
+                return JSONResponse(
+                    {"detail": "payload too large"}, status_code=413, headers=headers
+                )
+            body.extend(part)
+        try:
+            result = await self.vpn.exchange(bytes(body))
+        except ValidationError:
+            return JSONResponse({"detail": "invalid payload"}, status_code=422, headers=headers)
+        except ExchangeConflict:
+            return JSONResponse({"detail": "state mismatch"}, status_code=409, headers=headers)
+        return JSONResponse(result, headers=headers)
+
 
 def create_app(
     config: Config | None = None,
@@ -121,6 +152,13 @@ def create_app(
             "см. docs/operations.md"
         )
     db = Database(config.data_dir / "zarya.sqlite3")
+    vpn = None
+    if config.vpn_source and not config.dev_ui:
+        if not re.fullmatch(NAME, config.vpn_source) or not re.fullmatch(
+            r"[A-Za-z0-9_-]{32,128}", config.vpn_token
+        ):
+            raise RuntimeError("Некорректная настройка VPN bridge")
+        vpn = VpnBridge(db, config.vpn_source, config.vpn_token)
     prompts = DEFAULT_PROMPTS
     if db.path.is_file():
         with sqlite3.connect(f"file:{db.path.as_posix()}?mode=ro", uri=True) as c:
@@ -182,6 +220,7 @@ def create_app(
         research,
         media,
         avatars,
+        vpn,
     )
     obsidian = ObsidianBridge(
         memory,
@@ -235,7 +274,7 @@ def create_app(
                 await db.close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(LocalBoundary, config=config)
+    app.add_middleware(LocalBoundary, config=config, vpn=vpn)
     app.state.db = db
     app.state.sessions = sessions
     app.state.telegram = telegram
