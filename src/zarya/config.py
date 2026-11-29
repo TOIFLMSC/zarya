@@ -17,6 +17,8 @@ class Config:
     ffprobe_path: str = ""
     prompts_file: Path | None = None
     obsidian_file: Path | None = None
+    vpn_source: str = ""
+    vpn_token: str = field(default="", repr=False)
 
     @property
     def origins(self) -> set[str]:
@@ -34,6 +36,8 @@ class Config:
         key_file = data_dir / "openai-api-key.txt"
         if not api_key and key_file.is_file():
             api_key = key_file.read_text(encoding="utf-8-sig").strip()
+        vpn_file = data_dir / "vpn-bridge-token.txt"
+        vpn_source = os.environ.get("ZARYA_VPN_SOURCE", "")
         return cls(
             data_dir=data_dir,
             web_dir=Path(os.environ.get("ZARYA_WEB_DIR", root / "web" / "dist")).resolve(),
@@ -47,4 +51,8 @@ class Config:
                 os.environ.get("ZARYA_PROMPTS_FILE", data_dir / "prompts.json")
             ).resolve(),
             obsidian_file=data_dir / "obsidian.local.json",
+            vpn_source=vpn_source,
+            vpn_token=vpn_file.read_text(encoding="utf-8-sig").strip()
+            if vpn_source and vpn_file.is_file()
+            else "",
         )

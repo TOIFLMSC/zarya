@@ -6,7 +6,7 @@ import logging
 import time
 import traceback
 from contextlib import suppress
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from aiogram import Bot
 from aiogram.exceptions import (
@@ -19,7 +19,13 @@ from aiogram.exceptions import (
     TelegramServerError,
     TelegramUnauthorizedError,
 )
-from aiogram.types import MessageEntity, ReactionTypeEmoji, ReplyParameters
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    MessageEntity,
+    ReactionTypeEmoji,
+    ReplyParameters,
+)
 
 from zarya.avatars import AvatarEngine
 from zarya.dialogue import DialogueEngine
@@ -29,6 +35,7 @@ from zarya.memory import MemoryEngine
 from zarya.photos import MAX_BYTES, PhotoEngine
 from zarya.research import ResearchEngine
 from zarya.telegram_store import TelegramStore
+from zarya.vpn_bridge import VpnBridge, VpnTransport
 
 
 class Transport(Protocol):
@@ -83,7 +90,7 @@ class AiogramTransport:
             limit=100,
             timeout=25,
             request_timeout=35,
-            allowed_updates=["message", "edited_message", "my_chat_member"],
+            allowed_updates=["message", "edited_message", "my_chat_member", "callback_query"],
         )
         # Incoming options may instantiate aiogram Default sentinels not present on the wire
         # (e.g. LinkPreviewOptions). Serialize only fields received from Telegram.
@@ -112,6 +119,25 @@ class AiogramTransport:
             reply_parameters=ReplyParameters(message_id=reply_id) if reply_id else None,
         )
         return result.message_id
+
+    async def vpn_edit(self, chat: str, message: int, text: str, callback: str | None) -> None:
+        keyboard = (
+            [[InlineKeyboardButton(text="Подтвердить переход", callback_data=callback)]]
+            if callback
+            else []
+        )
+        await self.bot.edit_message_text(
+            chat_id=int(chat),
+            message_id=message,
+            text=text,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard),
+            request_timeout=10,
+        )
+
+    async def vpn_answer(self, callback: str, text: str) -> None:
+        await self.bot.answer_callback_query(
+            callback_query_id=callback, text=text, request_timeout=4
+        )
 
     async def typing(self, chat_id: str, thread_id: int | None) -> bool:
         return await self.bot.send_chat_action(
@@ -179,6 +205,7 @@ class TelegramRuntime:
         research: ResearchEngine | None = None,
         media: MediaEngine | None = None,
         avatars: AvatarEngine | None = None,
+        vpn: VpnBridge | None = None,
     ):
         self.store = store
         self.dialogue = dialogue
@@ -187,6 +214,7 @@ class TelegramRuntime:
         self.research = research
         self.media = media
         self.avatars = avatars
+        self.vpn = vpn
         self._token = token
         self.transport = transport
         self.enabled = bool(token or transport) and not disabled
@@ -197,6 +225,7 @@ class TelegramRuntime:
         self.bot: dict[str, Any] | None = None
         self.tasks: list[asyncio.Task[None]] = []
         self.last_poll: float | None = None
+        self.vpn_retry_at = 0.0
         self.api_calls = 0
         self.admin_ready = asyncio.Event()
 
@@ -345,7 +374,20 @@ class TelegramRuntime:
                     offset = await self.store.offset(bot_id)
                     self.api_calls += 1
                     updates = await self.transport.updates(offset)
-                    await self.store.ingest(bot_id, str(self.bot["username"]), updates)
+                    answers = await self.store.ingest(
+                        bot_id, str(self.bot["username"]), updates, self.vpn
+                    )
+                    if answers:
+                        transport = cast(VpnTransport, self.transport)
+                        for callback, text in answers:
+                            with suppress(
+                                TelegramBadRequest,
+                                TelegramNetworkError,
+                                TelegramServerError,
+                                TelegramRetryAfter,
+                                TimeoutError,
+                            ):
+                                await transport.vpn_answer(callback, text)
                     self.last_poll = time.time()
                     if self.connection != "failed":
                         self.connection, self.error = "connected", None
@@ -399,6 +441,7 @@ class TelegramRuntime:
             self.connection, self.error = "failed", "media_worker_failed"
 
     async def work(self, bot_id: str) -> None:
+        vpn_turn = True
         try:
             while True:
                 if self.connection in {"failed", "blocked"}:
@@ -407,13 +450,38 @@ class TelegramRuntime:
                     for _ in range(25):
                         if not await self.store.process_one(bot_id):
                             break
-                await self.deliver_one(bot_id)
+                if not vpn_turn or not await self.deliver_vpn(bot_id):
+                    await self.deliver_one(bot_id)
+                vpn_turn = not vpn_turn
                 # Service messages are infrequent; one sender, <=1 send/sec globally.
                 await asyncio.sleep(1)
         except asyncio.CancelledError:
             raise
         except Exception:
             self.connection, self.error = "failed", "worker_failed"
+
+    async def deliver_vpn(self, bot_id: str) -> bool:
+        if (
+            not self.vpn
+            or not self.transport
+            or self.connection != "connected"
+            or time.monotonic() < self.vpn_retry_at
+        ):
+            return False
+        try:
+            return await self.vpn.deliver(bot_id, cast(VpnTransport, self.transport))
+        except TelegramRetryAfter as exc:
+            self.vpn_retry_at = time.monotonic() + max(1, exc.retry_after)
+        except (
+            TelegramBadRequest,
+            TelegramForbiddenError,
+            TelegramNetworkError,
+            TelegramServerError,
+            TimeoutError,
+        ):
+            # Ambiguous sends keep their durable claim. Idempotent edits can retry.
+            self.vpn_retry_at = time.monotonic() + 3
+        return False
 
     async def generate(self, bot_id: str) -> None:
         assert self.dialogue is not None

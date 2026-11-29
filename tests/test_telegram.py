@@ -343,7 +343,12 @@ async def test_adapter_preserves_telegram_aliases():
     transport = AiogramTransport("123456:" + "x" * 35)
 
     async def updates(**kwargs):
-        assert kwargs["allowed_updates"] == ["message", "edited_message", "my_chat_member"]
+        assert kwargs["allowed_updates"] == [
+            "message",
+            "edited_message",
+            "my_chat_member",
+            "callback_query",
+        ]
         assert kwargs["request_timeout"] > kwargs["timeout"]
         return [Update.model_validate(event(1))]
 
