@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from zarya.database import Database
 from zarya.models import Settings
+from zarya.vpn_copy import CONFIRM, Copy, Preferences, VpnCopy, preferences
 
 PATH = "/api/vpn/v1/exchange"
 CALLBACK = "vpn1:"
@@ -83,7 +84,9 @@ class Exchange(WireModel):
 
 class VpnTransport(Protocol):
     async def send(self, chat_id: str, text: str, thread_id: int | None) -> int: ...
-    async def vpn_edit(self, chat: str, message: int, text: str, callback: str | None) -> None: ...
+    async def vpn_edit(
+        self, chat: str, message: int, text: str, callback: str | None, label: str = CONFIRM
+    ) -> None: ...
     async def vpn_answer(self, callback: str, text: str) -> None: ...
 
 
@@ -114,10 +117,10 @@ def private_owner(message: dict[str, Any], sender: dict[str, Any], owner: str) -
 
 def event_text(e: Event) -> str | None:
     titles = {
-        "incident.opened": "Отказ маршрута MAIN",
-        "incident.closed": "Доступ через MAIN восстановлен",
-        "incident.exhausted": "Рабочих резервов нет",
-        "switch.finished": "Результат переключения MAIN",
+        "incident.opened": "Основной маршрут VPN не прошёл проверку.",
+        "incident.closed": "VPN снова работает.",
+        "incident.exhausted": "Подходящих резервных серверов пока нет.",
+        "switch.finished": "Проверила результат переключения VPN.",
     }
     title = titles.get(e.kind)
     if title is None:
@@ -148,8 +151,7 @@ def event_text(e: Event) -> str | None:
                 "unknown": "Доступность Telegram и YouTube через MAIN не подтверждена.",
             }[e.result.health]
         )
-    when = datetime.fromtimestamp(e.at, UTC).strftime("%d.%m.%Y %H:%M UTC")
-    return "\n".join(filter(None, [f"VPN · {title}", f"MAIN: {e.main}", reason, *details, when]))
+    return " ".join(filter(None, [title, f"Основной сервер — {e.main}.", reason, *details]))
 
 
 class VpnBridge:
@@ -160,6 +162,7 @@ class VpnBridge:
         self.source = source
         self.token = token
         self.clock = clock
+        self.copy = VpnCopy(db, None, clock)
 
     def authorize(self, authorization: str) -> bool:
         return hmac.compare_digest(authorization.encode(), ("Bearer " + self.token).encode())
@@ -183,6 +186,7 @@ class VpnBridge:
         async with self.db.transaction() as conn:
             if req.owner != await owner_id(conn):
                 raise ExchangeConflict
+            prefs = await preferences(conn)
             prev = await one(
                 conn,
                 "SELECT owner,ack,sequence,snapshot FROM vpn_state WHERE source=?",
@@ -200,6 +204,12 @@ class VpnBridge:
             ack = int(prev[1]) if prev else 0
             if s.event_head < ack:
                 raise ExchangeConflict
+            if prefs.enabled and prefs.awaiting_snapshot:
+                await conn.execute(
+                    "UPDATE vpn_preferences SET awaiting_snapshot=0,suppress_through=? WHERE id=1",
+                    (s.event_head,),
+                )
+                prefs = prefs._replace(awaiting_snapshot=False, suppress_through=s.event_head)
             for event in req.events:
                 if event.id <= ack:
                     continue
@@ -210,7 +220,7 @@ class VpnBridge:
                     (self.source, event.id, event.offer_id, event.kind, event.model_dump_json()),
                 )
                 text = event_text(event)
-                if text is not None:
+                if text is not None and prefs.enabled and event.id > prefs.suppress_through:
                     await self._notice(conn, f"event:{event.id}", req.owner, None, text)
                 if event.kind == "offer.accepted" and event.command:
                     await self._finish_command(
@@ -237,13 +247,15 @@ class VpnBridge:
                     expired = await cur.fetchall()
                 for (command_id,) in expired:
                     await self._finish_command(conn, req.owner, command_id, "stale")
-            command = await one(
-                conn,
-                "SELECT id,owner,offer_id,revision,expires FROM vpn_commands "
-                "WHERE source=? AND owner=? AND result IS NULL AND expires>? "
-                "ORDER BY rowid LIMIT 1",
-                (self.source, req.owner, now),
-            )
+            command = None
+            if prefs.enabled:
+                command = await one(
+                    conn,
+                    "SELECT id,owner,offer_id,revision,expires FROM vpn_commands "
+                    "WHERE source=? AND owner=? AND result IS NULL AND expires>? AND generation=? "
+                    "ORDER BY rowid LIMIT 1",
+                    (self.source, req.owner, now, prefs.generation),
+                )
         fields = ("id", "owner", "offer_id", "revision", "expires")
         return {"ack": ack, "command": dict(zip(fields, command, strict=True)) if command else None}
 
@@ -262,10 +274,17 @@ class VpnBridge:
             (status, self.source, command, owner, offer_id, offer_id),
         )
         if changed.rowcount:
+            prefs = await preferences(conn)
+            current = await one(
+                conn, "SELECT generation FROM vpn_commands WHERE source=? AND id=?",
+                (self.source, command),
+            )
+            if not prefs.enabled or not current or current[0] != prefs.generation:
+                return
             text = {
-                "accepted": "VPN · ПК принял подтверждение перехода.",
-                "stale": "VPN · Предложение устарело. Действие отклонено.",
-                "observation_only": "VPN · ПК работает в режиме наблюдения.",
+                "accepted": "ПК принял подтверждение. Результат перехода ещё проверяется.",
+                "stale": "Предложение устарело, поэтому перехода по нему не будет.",
+                "observation_only": "VPN Switcher сейчас только наблюдает за маршрутом.",
             }[status]
             await self._notice(conn, f"command:{command}", owner, None, text)
 
@@ -289,17 +308,36 @@ class VpnBridge:
         now = int(self.clock())
         return s, now < min(s.valid_until, int(item[1]) + HEARTBEAT)
 
+    async def connection(
+        self, conn: aiosqlite.Connection, prefs: Preferences
+    ) -> dict[str, object]:
+        owner = await owner_id(conn)
+        snapshot, fresh = await self._latest(conn, owner)
+        item = await one(
+            conn, "SELECT received FROM vpn_state WHERE source=? AND owner=?", (self.source, owner)
+        )
+        return {
+            "received": item[0] if item else None,
+            "fresh": bool(fresh and not prefs.awaiting_snapshot),
+            "main": snapshot.main if snapshot else None,
+            "health": snapshot.health if snapshot else None,
+            "writable": snapshot.writable if fresh and snapshot else None,
+        }
+
     async def callback(self, conn: aiosqlite.Connection, bot: str, q: dict[str, Any]) -> str:
         owner = await owner_id(conn)
         msg = q.get("message") or {}
         if not private_owner(msg, q.get("from") or {}, owner):
             return "Действие доступно владельцу в личном чате."
+        prefs = await preferences(conn)
+        if not prefs.enabled or prefs.awaiting_snapshot:
+            return "Интеграция VPN сейчас приостановлена."
         token = q["data"][len(CALLBACK) :]
         item = await one(
             conn,
             "SELECT offer_id,revision FROM vpn_offers "
-            "WHERE source=? AND bot=? AND owner=? AND token=? AND message=?",
-            (self.source, bot, owner, token, msg.get("message_id")),
+            "WHERE source=? AND bot=? AND owner=? AND token=? AND message=? AND generation=?",
+            (self.source, bot, owner, token, msg.get("message_id"), prefs.generation),
         )
         snapshot, fresh = await self._latest(conn, owner)
         if (
@@ -322,7 +360,8 @@ class VpnBridge:
         if pending:
             return "Подтверждение уже передаётся на ПК."
         await conn.execute(
-            "INSERT INTO vpn_commands VALUES (?,?,?,?,?,?,?,NULL)",
+            "INSERT INTO vpn_commands "
+            "(id,source,bot,owner,offer_id,revision,expires,generation) VALUES (?,?,?,?,?,?,?,?)",
             (
                 secrets.token_urlsafe(18),
                 self.source,
@@ -330,6 +369,7 @@ class VpnBridge:
                 owner,
                 *item,
                 min(now + 60, snapshot.valid_until),
+                prefs.generation,
             ),
         )
         return "Передаю подтверждение на ПК."
@@ -340,31 +380,49 @@ class VpnBridge:
         owner = await owner_id(conn)
         if not private_owner(msg, msg.get("from") or {}, owner):
             return
+        prefs = await preferences(conn)
         s, fresh = await self._latest(conn, owner)
-        if s:
+        if not prefs.enabled:
+            text = "Интеграция с VPN Switcher выключена в настройках Зари."
+        elif prefs.awaiting_snapshot:
+            text = "Жду свежих данных от VPN Switcher."
+        elif s:
             health = {"up": "доступен", "down": "недоступен", "unknown": "не подтверждён"}[s.health]
             when = datetime.fromtimestamp(s.observed, UTC).strftime("%d.%m.%Y %H:%M UTC")
-            text = f"VPN · MAIN: {s.main} ({health}). Проверено {when}."
+            text = f"Основной маршрут {health}. Сервер — {s.main}. Проверка была в {when}."
             if not fresh:
                 text += " Свежих данных от ПК нет."
         else:
-            text = "VPN · Данных от ПК пока нет."
+            text = "У меня пока нет данных от VPN Switcher."
         await self._notice(conn, f"status:{bot}:{update}", owner, bot, text)
 
     async def deliver(self, bot: str, transport: VpnTransport) -> bool:
+        offer_copy = None
         async with self.db.transaction() as conn:
             owner = await owner_id(conn)
             if not owner:
                 return False
             s, fresh = await self._latest(conn, owner)
-            active = s.offer if s and fresh else None
-            if active is not None:
+            prefs = await preferences(conn)
+            active = (
+                s.offer if s and fresh and prefs.enabled and not prefs.awaiting_snapshot else None
+            )
+            send_offer = False
+            if active is not None and s is not None:
+                already = await one(
+                    conn,
+                    "SELECT 1 FROM vpn_offers WHERE source=? AND bot=? AND owner=? AND offer_id=?",
+                    (self.source, bot, owner, active.id),
+                )
+                if not already:
+                    offer_copy = await self._offer_copy(conn, prefs, owner, active, s.writable)
+            if active is not None and offer_copy is not None:
                 # Claim before the external send. A lost result leaves at most one
                 # inert text whose identity/keyboard was never registered.
                 claimed = await conn.execute(
                     "INSERT OR IGNORE INTO "
-                    "vpn_offers(source,bot,owner,offer_id,revision,token,label) "
-                    "VALUES (?,?,?,?,?,?,?)",
+                    "vpn_offers(source,bot,owner,offer_id,revision,token,label,generation) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
                     (
                         self.source,
                         bot,
@@ -373,15 +431,14 @@ class VpnBridge:
                         active.revision,
                         secrets.token_urlsafe(18),
                         active.to,
+                        prefs.generation,
                     ),
                 )
                 send_offer = claimed.rowcount == 1
-            else:
-                send_offer = False
-        if active and send_offer:
+        if active and send_offer and offer_copy:
             try:
                 message = await transport.send(
-                    owner, f"VPN · Доступен избранный узел {active.to}.", None
+                    owner, offer_copy.text, None
                 )
             except TelegramRetryAfter:
                 async with self.db.transaction() as conn:
@@ -402,35 +459,63 @@ class VpnBridge:
             return True
         return await self._deliver_notice(owner, bot, transport)
 
+    async def _offer_copy(
+        self, conn: aiosqlite.Connection, prefs: Preferences, owner: str, offer: Offer,
+        writable: bool,
+    ) -> Copy | None:
+        action = "Можно перейти на него." if writable else "ПК сейчас в режиме наблюдения."
+        copy = Copy(f"Избранный сервер {offer.to} доступен. {action}",
+                    CONFIRM if writable else None)
+        return await self.copy.prepare(
+            conn, prefs, f"offer:{self.source}:{offer.id}:{offer.revision}", owner, copy
+        )
+
     async def _edit_offer(self, owner: str, bot: str, transport: VpnTransport) -> bool:
         async with self.db.transaction() as conn:
             if owner != await owner_id(conn):
                 return False
             s, fresh = await self._latest(conn, owner)
             active = s.offer if s else None
+            prefs = await preferences(conn)
             async with conn.execute(
-                "SELECT offer_id,revision,token,label,message,layout FROM vpn_offers "
+                "SELECT offer_id,revision,token,label,message,layout,generation FROM vpn_offers "
                 "WHERE source=? AND bot=? AND owner=? AND message IS NOT NULL "
                 "AND layout NOT IN ('closed','gone') "
                 "ORDER BY offer_id",
                 (self.source, bot, owner),
             ) as cur:
                 rows = await cur.fetchall()
-            for oid, revision, token, label, message, layout in rows:
+            for oid, revision, token, label, message, layout, generation in rows:
                 callback = None
-                if active and (oid, revision) == (active.id, active.revision):
-                    desired = "read_only"
-                    text = f"VPN · Доступен избранный узел {label}."
-                    if fresh and s and s.writable:
-                        desired = "writable"
-                        callback = CALLBACK + token
-                    elif fresh:
-                        text += " ПК в режиме наблюдения."
-                    if not fresh:
+                button = CONFIRM
+                if not prefs.enabled or prefs.awaiting_snapshot:
+                    desired = "disabled"
+                    text = "Интеграция с VPN Switcher приостановлена."
+                elif active and (oid, revision) == (active.id, active.revision):
+                    if not fresh or s is None:
                         desired = "offline"
-                        text = (
-                            f"VPN · Предложение для {label} приостановлено. Жду свежей проверки ПК."
-                        )
+                        text = f"Предложение для {label} приостановлено. Жду свежей проверки ПК."
+                    else:
+                        desired = "writable" if s.writable else "read_only"
+                        if desired == layout and generation == prefs.generation:
+                            continue
+                        copy = await self._offer_copy(conn, prefs, owner, active, s.writable)
+                        if copy is None and s.writable:
+                            continue
+                        text = copy.text if copy else f"ПК наблюдает за сервером {label}."
+                        if copy and copy.button:
+                            button = copy.button
+                        if generation != prefs.generation:
+                            token = secrets.token_urlsafe(18)
+                            generation = prefs.generation
+                            await conn.execute(
+                                "UPDATE vpn_offers SET token=?,generation=?,layout='' "
+                                "WHERE source=? AND bot=? AND owner=? AND offer_id=?",
+                                (token, generation, self.source, bot, owner, oid),
+                            )
+                            layout = ""
+                        if s.writable:
+                            callback = CALLBACK + token
                 else:
                     record = await one(
                         conn,
@@ -440,21 +525,21 @@ class VpnBridge:
                     )
                     desired = "closed" if record else "closed_pending"
                     if record and record[0] == "offer.accepted":
-                        text = f"VPN · Предложение для {label} подтверждено."
+                        text = f"Подтверждение перехода на {label} принято. Жду результат проверки."
                     elif (
                         record
                         and Event.model_validate_json(record[1]).reason == "candidate_unavailable"
                     ):
-                        text = f"VPN · Предложение отозвано. Избранный узел {label} недоступен."
+                        text = f"Предложение отозвано. Избранный узел {label} недоступен."
                     else:
-                        text = f"VPN · Предложение для {label} больше неактуально."
+                        text = f"Предложение для {label} больше неактуально."
                 if desired != layout:
                     edited_message = message
                     break
             else:
                 return False
         try:
-            await transport.vpn_edit(owner, edited_message, text, callback)
+            await transport.vpn_edit(owner, edited_message, text, callback, button)
         except TelegramForbiddenError:
             desired = "gone"
         except TelegramBadRequest as exc:
@@ -469,8 +554,8 @@ class VpnBridge:
         async with self.db.transaction() as conn:
             await conn.execute(
                 "UPDATE vpn_offers SET layout=? "
-                "WHERE source=? AND bot=? AND owner=? AND offer_id=?",
-                (desired, self.source, bot, owner, oid),
+                "WHERE source=? AND bot=? AND owner=? AND offer_id=? AND token=? AND generation=?",
+                (desired, self.source, bot, owner, oid, token, generation),
             )
         return True
 
@@ -487,12 +572,21 @@ class VpnBridge:
             )
             if item is None:
                 return False
+            prefs = await preferences(conn)
+            rendered = Copy(item[1])
+            if prefs.enabled:
+                result = await self.copy.prepare(
+                    conn, prefs, f"notice:{self.source}:{item[0]}", owner, rendered
+                )
+                if result is None:
+                    return False
+                rendered = result
             await conn.execute(
                 "UPDATE vpn_notices SET attempted=1 WHERE source=? AND key=?",
                 (self.source, item[0]),
             )
         try:
-            await transport.send(owner, item[1], None)
+            await transport.send(owner, rendered.text, None)
         except TelegramRetryAfter:
             async with self.db.transaction() as conn:
                 await conn.execute(

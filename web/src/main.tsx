@@ -19,6 +19,7 @@ import { BehaviorPanel } from "./BehaviorPanel";
 import { PilotPanel } from "./PilotPanel";
 import { OverviewActivity } from "./OverviewActivity";
 import { SettingsSection, revealInvalidField } from "./SettingsSection";
+import { IntegrationsPanel } from "./IntegrationsPanel";
 
 function Mark() {
   return (
@@ -193,6 +194,7 @@ const sections = {
     icon: "↗",
     description: "Подключение бота и разрешения групп и личных разговоров.",
   },
+  integrations: { title: "Интеграции", icon: "⇄", description: "" },
   dialogues: { title: "Диалоги", icon: "◌", description: "Сообщения, ответы и доставка." },
   memory: {
     title: "Память",
@@ -437,6 +439,8 @@ function Panel({ session, onExit }: { session: Session; onExit: () => void }) {
           )}
           {page === "telegram" ? (
             <TelegramPanel csrf={session.csrf} onUnauthorized={onExit} />
+          ) : page === "integrations" ? (
+            <IntegrationsPanel csrf={session.csrf} onUnauthorized={onExit} onDirty={setMemoryDirty} />
           ) : page === "dialogues" ? (
             <DialoguePanel csrf={session.csrf} onUnauthorized={onExit} />
           ) : page === "memory" ? (

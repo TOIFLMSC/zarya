@@ -1,6 +1,120 @@
 import time
+from unittest.mock import AsyncMock
+
+import pytest
 
 from zarya.vpn_bridge import Exchange, VpnBridge, private_owner
+
+
+async def test_integrations_settings_and_preview(tmp_path):
+    from test_app import running, setup
+
+    async with running(tmp_path) as (_, client):
+        assert (await client.get("/api/integrations")).status_code == 401
+        await setup(client, tmp_path)
+        rows = (await client.get("/api/integrations")).json()
+        vpn = rows[0]
+        assert vpn["id"] == "vpn-switcher" and vpn["enabled"]
+        assert vpn["style"] == "zarya" and not vpn["configured"]
+        body = {"revision": vpn["revision"], "enabled": False, "style": "short"}
+        assert (await client.put("/api/integrations/vpn-switcher", json=body)).status_code == 200
+        assert (await client.put("/api/integrations/vpn-switcher", json=body)).status_code == 409
+        preview = await client.post(
+            "/api/integrations/vpn-switcher/preview", json={"sample": "offer", "style": "short"}
+        )
+        assert preview.status_code == 200 and preview.json()["button"]
+
+
+def offer_packet(now, owner):
+    import json
+
+    return json.dumps({
+        "source": "stand", "owner": owner, "receipt": None, "events": [],
+        "snapshot": {
+            "sequence": 1, "event_head": 0, "observed": now, "valid_until": now + 120,
+            "main": "Frankfurt", "health": "up", "writable": True,
+            "offer": {"id": 1, "revision": "a" * 32, "from": "Frankfurt", "to": "Warsaw"},
+        },
+    }).encode()
+
+
+@pytest.mark.parametrize("slow", [False, True])
+async def test_offer_message_and_label_share_one_model_call(tmp_path, slow):
+    from zarya.database import Database
+    from zarya.models import Settings
+    from zarya.openai_adapter import ModelResult
+    from zarya.vpn_copy import VpnCopy
+
+    now, owner = 1_800_000_000, "1234"
+    clock = [now]
+    db = Database(tmp_path / "state.sqlite")
+    tg = Telegram()
+    await db.open()
+    try:
+        async with db.transaction() as conn:
+            await conn.execute(
+                "UPDATE settings SET document=?",
+                (Settings(owner_telegram_id=owner, owner_name="Андрей").model_dump_json(),),
+            )
+        adapter = AsyncMock()
+        adapter.generate.return_value = ModelResult(
+            text='{"text":"Андрей, {{facts}}","button":"Да, переключить"}'
+        )
+        bridge = VpnBridge(db, "stand", "x" * 32, lambda: clock[0])
+        bridge.copy = VpnCopy(db, adapter, lambda: clock[0])
+        await bridge.exchange(offer_packet(now, owner))
+        assert not await bridge.deliver("42", tg)
+        if slow:
+            clock[0] += 4
+        else:
+            assert await bridge.copy.work()
+        assert await bridge.deliver("42", tg)
+        assert await bridge.deliver("42", tg)
+        assert not await bridge.copy.work()
+        assert adapter.generate.await_count == (0 if slow else 1)
+        assert "Warsaw" in tg.sends[0][1]
+        assert tg.edits[0][2] == tg.sends[0][1]
+        assert tg.edits[0][3].startswith("vpn1:")
+        assert tg.edits[0][4] == ("Подтвердить переход" if slow else "Да, переключить")
+    finally:
+        await db.close()
+
+
+async def test_pause_cannot_reactivate_an_old_button(tmp_path):
+    from test_app import running, setup
+
+    from zarya.models import Settings
+
+    async with running(tmp_path) as (app, client):
+        await setup(client, tmp_path)
+        db = app.state.db
+        now, owner = 1_800_000_000, "1234"
+        tg = Telegram()
+        async with db.transaction() as conn:
+            await conn.execute(
+                "UPDATE settings SET document=?",
+                (Settings(owner_telegram_id=owner).model_dump_json(),),
+            )
+        bridge = VpnBridge(db, "stand", "x" * 32, lambda: now)
+        await bridge.exchange(offer_packet(now, owner))
+        assert await bridge.deliver("42", tg)
+        assert await bridge.deliver("42", tg)
+        old_token = tg.edits[-1][3]
+        q = {"data": old_token, "from": {"id": 1234},
+             "message": {"chat": {"id": 1234, "type": "private"}, "message_id": 1}}
+        for revision, enabled in ((1, False), (2, True)):
+            saved = await client.put("/api/integrations/vpn-switcher", json={
+                "revision": revision, "enabled": enabled, "style": "short",
+            })
+            assert saved.status_code == 200
+            async with db.transaction() as conn:
+                assert "приостановлена" in await bridge.callback(conn, "42", q)
+        await bridge.exchange(offer_packet(now, owner))
+        async with db.transaction() as conn:
+            assert "неактуально" in await bridge.callback(conn, "42", q)
+        assert await bridge.deliver("42", tg)
+        assert tg.edits[-1][1] == 1 and tg.edits[-1][3] != old_token
+        assert len(tg.sends) == 1
 
 
 def test_owner_and_bounded_contract():
@@ -45,10 +159,10 @@ class Telegram:
             raise TimeoutError
         return len(self.sends)
 
-    async def vpn_edit(self, chat, message, text, callback):
+    async def vpn_edit(self, chat, message, text, callback, label="Подтвердить переход"):
         if self.failed_edit:
             raise TimeoutError
-        self.edits.append((chat, message, text, callback))
+        self.edits.append((chat, message, text, callback, label))
 
     async def vpn_answer(self, callback, text):
         pass
@@ -309,7 +423,8 @@ async def test_durable_acceptance_wins_over_timeout_during_reconnect(tmp_path):
                 (Settings(owner_telegram_id=owner).model_dump_json(),),
             )
             await conn.execute(
-                "INSERT INTO vpn_commands VALUES (?,?,?,?,?,?,?,NULL)",
+                "INSERT INTO vpn_commands "
+                "(id,source,bot,owner,offer_id,revision,expires) VALUES (?,?,?,?,?,?,?)",
                 ("test_command", "stand", "42", owner, 1, "a" * 32, now - 1),
             )
         bridge = VpnBridge(db, "stand", "x" * 32, lambda: now)

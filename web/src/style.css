@@ -965,7 +965,8 @@ summary:focus-visible {
 .peer-info {
   min-width: 0;
 }
-.peer-option {
+.peer-option,
+.integration-toggle {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -974,6 +975,21 @@ summary:focus-visible {
 .peer-option input {
   width: auto;
   margin: 0;
+}
+.integration-toggle {
+  min-height: 44px;
+  cursor: pointer;
+}
+.integration-toggle input {
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.integration-settings {
+  display: grid;
+  gap: 16px;
 }
 .peer-actions {
   display: flex;

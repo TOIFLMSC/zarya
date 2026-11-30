@@ -52,6 +52,7 @@ from zarya.models import (
     SettingsSnapshot,
     SettingsUpdate,
     SetupInput,
+    StrictModel,
 )
 from zarya.obsidian import ObsidianBridge
 from zarya.openai_adapter import ModelAdapter, OpenAIAdapter, SpeechAdapter
@@ -65,6 +66,18 @@ from zarya.telegram_runtime import TelegramRuntime, Transport
 from zarya.telegram_store import TelegramStore
 from zarya.vpn_bridge import NAME, ExchangeConflict, VpnBridge
 from zarya.vpn_bridge import PATH as VPN_PATH
+from zarya.vpn_copy import WAIT_SECONDS, Sample, Style, VpnCopy, preferences, sample_copy
+
+
+class IntegrationUpdate(StrictModel):
+    revision: int
+    enabled: bool
+    style: Style
+
+
+class IntegrationPreview(StrictModel):
+    sample: Sample
+    style: Style
 
 COOKIE = "zarya_session"
 PROMPT_EDITOR_PATH = "/api/configuration/prompts"
@@ -192,6 +205,9 @@ def create_app(
             else None
         ),
     )
+    vpn_copy = VpnCopy(db, dialogue.adapter)
+    if vpn:
+        vpn.copy = vpn_copy
     photos = PhotoEngine(telegram_store, dialogue.adapter, config.data_dir)
     dialogue.photos = photos
     avatars = AvatarEngine(telegram_store, dialogue.adapter)
@@ -480,6 +496,59 @@ def create_app(
 
     def behavior_bot() -> str:
         return str(telegram.bot["id"]) if telegram.bot else ""
+
+    async def vpn_card() -> dict[str, object]:
+        async with db.transaction() as conn:
+            saved = await preferences(conn)
+            connection = await vpn.connection(conn, saved) if vpn else {}
+        return {
+            "id": "vpn-switcher",
+            "name": "VPN Switcher",
+            "description": "Состояние маршрута, уведомления и предложения смены узла.",
+            "configured": vpn is not None,
+            "enabled": saved.enabled,
+            "style": saved.style,
+            "revision": saved.revision,
+            **connection,
+        }
+
+    @app.get("/api/integrations", dependencies=[Depends(authenticated)])
+    async def integrations() -> list[dict[str, object]]:
+        return [await vpn_card()]
+
+    @app.put("/api/integrations/vpn-switcher", dependencies=[Depends(authenticated)])
+    async def save_integration(body: IntegrationUpdate) -> dict[str, object]:
+        async with db.transaction() as conn:
+            previous = await preferences(conn)
+            if body.revision != previous.revision:
+                raise HTTPException(409, "Настройки уже изменились. Обновите страницу.")
+            changed = body.enabled != previous.enabled
+            await conn.execute(
+                "UPDATE vpn_preferences SET enabled=?,style=?,revision=revision+1,"
+                "generation=generation+?,awaiting_snapshot=? WHERE id=1",
+                (body.enabled, body.style, int(changed),
+                 changed or previous.awaiting_snapshot),
+            )
+            if changed:
+                await conn.execute("UPDATE vpn_notices SET attempted=1 WHERE attempted=0")
+            if changed or previous.style != body.style:
+                await conn.execute(
+                    "UPDATE vpn_copy SET state='fallback' WHERE state IN ('queued','started')"
+                )
+        return await vpn_card()
+
+    preview_gate = asyncio.Lock()
+
+    @app.post("/api/integrations/vpn-switcher/preview", dependencies=[Depends(authenticated)])
+    async def preview_integration(body: IntegrationPreview) -> dict[str, object]:
+        if preview_gate.locked():
+            raise HTTPException(429, "Предыдущий пример ещё формируется.")
+        async with preview_gate:
+            sample = sample_copy(body.sample)
+            if body.style == "zarya":
+                settings = (await db.settings()).settings
+                sample = await vpn_copy.generate(sample, settings, WAIT_SECONDS)
+            return sample._asdict()
 
     @app.get("/api/behavior", dependencies=[Depends(authenticated)])
     async def get_behavior(
