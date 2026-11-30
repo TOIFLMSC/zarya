@@ -549,7 +549,7 @@ def create_app(
             if body.style == "zarya":
                 settings = (await db.settings()).settings
                 sample = await vpn_copy.generate(
-                    sample, settings, WAIT_SECONDS, "vpn_preview", behavior_bot()
+                    sample, settings, vpn_copy.clock() + WAIT_SECONDS, "vpn_preview", behavior_bot()
                 )
             return sample._asdict()
 

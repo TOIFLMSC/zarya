@@ -79,12 +79,13 @@ class VpnCopy:
             )
 
     async def generate(
-        self, copy: Copy, settings: Settings, seconds: float,
+        self, copy: Copy, settings: Settings, deadline: float,
         operation: Literal["vpn_copy", "vpn_preview"] = "vpn_copy",
         bot: str | None = None,
     ) -> Copy:
-        if not self.adapter or seconds <= 0:
-            return copy._replace(mode="fallback")
+        fallback = copy._replace(mode="fallback")
+        if not self.adapter or self.clock() >= deadline:
+            return fallback
         frames = [SLOT, f"Коротко про VPN. {SLOT}", f"Небольшое обновление. {SLOT}"]
         name = settings.owner_name
         if re.fullmatch(r"[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё .’'-]{0,39}", name):
@@ -97,6 +98,8 @@ class VpnCopy:
         }
         started = time.monotonic()
         async with self.db.transaction() as conn:
+            if self.clock() >= deadline:
+                return fallback
             row = await conn.execute(
                 "INSERT INTO model_calls(provider,model,state,created_at,operation,"
                 "pricing_profile,integration_bot_id) VALUES ('openai',?,'started',?,?,?,?)",
@@ -104,10 +107,13 @@ class VpnCopy:
                  pricing_profile(settings.model), bot or None),
             )
             call_id = row.lastrowid
-        fallback = copy._replace(mode="fallback")
         result = ModelResult(state="unknown", error="vpn_render_interrupted")
         try:
-            async with asyncio.timeout(seconds):
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                result.state, result.error = "cancelled", "vpn_render_deadline"
+                return fallback
+            async with asyncio.timeout(remaining):
                 result = await self.adapter.generate({
                     "model": settings.model,
                     "reasoning": {"effort": "low"},
@@ -154,7 +160,7 @@ class VpnCopy:
                     "UPDATE model_calls SET state=?,model=?,cost_usd=?,usage_json=?,"
                     "error_code=?,latency_ms=?,finished_at=? WHERE id=?",
                     (result.state, result.model or settings.model,
-                     estimate_cost(result, settings.model),
+                     0.0 if result.state == "cancelled" else estimate_cost(result, settings.model),
                      json.dumps(result.usage) if result.usage is not None else None,
                      result.error, int((time.monotonic() - started) * 1000),
                      datetime.now(UTC).isoformat(), call_id),
@@ -211,9 +217,7 @@ class VpnCopy:
                 return False
             key, facts, button, deadline = row
             await conn.execute("UPDATE vpn_copy SET state='started' WHERE key=?", (key,))
-        result = await self.generate(
-            Copy(facts, button), settings, deadline - self.clock(), bot=bot
-        )
+        result = await self.generate(Copy(facts, button), settings, deadline, bot=bot)
         async with self.db.transaction() as conn:
             await conn.execute(
                 "UPDATE vpn_copy SET state=?,text=?,label=? WHERE key=? AND state='started'",

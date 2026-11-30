@@ -509,11 +509,16 @@ class VpnBridge:
                         desired = "writable" if s.writable else "read_only"
                         if desired == layout and generation == prefs.generation:
                             continue
-                        copy = await self._offer_copy(conn, prefs, owner, active, s.writable)
-                        if copy is None and s.writable:
+                        copy: Copy | None
+                        if not s.writable and layout == "writable":
+                            # Revoke the keyboard immediately using the known status.
+                            copy = Copy(f"ПК наблюдает за сервером {label}.")
+                        else:
+                            copy = await self._offer_copy(conn, prefs, owner, active, s.writable)
+                        if copy is None:
                             continue
-                        text = copy.text if copy else f"ПК наблюдает за сервером {label}."
-                        if copy and copy.button:
+                        text = copy.text
+                        if copy.button:
                             button = copy.button
                         if generation != prefs.generation:
                             token = secrets.token_urlsafe(18)

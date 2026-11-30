@@ -94,6 +94,54 @@ async def test_offer_message_and_label_share_one_model_call(tmp_path, reply):
 
         summary = await Operations(db).overview(bot="42")
         assert summary["summary"]["calls"] == (0 if reply == "expired" else 1)
+        if reply == "ready":
+            snapshot = json.loads(offer_packet(now, owner))
+            snapshot["snapshot"].update(sequence=2, writable=False)
+            await bridge.exchange(json.dumps(snapshot).encode())
+            assert await bridge.deliver("42", tg) and tg.edits[-1][3] is None
+            assert not await bridge.copy.work("42")
+            assert adapter.generate.await_count == 1
+    finally:
+        await db.close()
+
+
+async def test_copy_worker_does_not_start_model_after_ledger_lock_delay(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from zarya.database import Database
+    from zarya.models import Settings
+    from zarya.openai_adapter import ModelResult
+    from zarya.vpn_copy import VpnCopy
+
+    now, owner = 1_800_000_000, "1234"
+    clock = [now]
+    db = Database(tmp_path / "vpn.sqlite")
+    await db.open()
+    try:
+        async with db.transaction() as conn:
+            await conn.execute(
+                "UPDATE settings SET document=?",
+                (Settings(owner_telegram_id=owner).model_dump_json(),),
+            )
+        bridge = VpnBridge(db, "stand", "x" * 32, lambda: clock[0])
+        adapter = AsyncMock()
+        adapter.generate.return_value = ModelResult(text='{"text":"{{facts}}","button":null}')
+        bridge.copy = VpnCopy(db, adapter, lambda: clock[0])
+        await bridge.exchange(offer_packet(now, owner))
+        assert not await bridge.deliver("42", Telegram())
+        original = db.transaction
+        elapsed = iter((0, 4))
+
+        @asynccontextmanager
+        async def delayed():
+            async with original() as conn:
+                clock[0] += next(elapsed, 0)
+                yield conn
+
+        monkeypatch.setattr(db, "transaction", delayed)
+        assert await bridge.copy.work("42")
+        adapter.generate.assert_not_called()
+        assert (await db.one("SELECT COUNT(*) FROM model_calls"))[0] == 0
     finally:
         await db.close()
 
