@@ -155,6 +155,8 @@ async def pending_edit(
         binding["post_rebound"] = True
         if payload.get("post_members"):
             binding["post_members"] = payload["post_members"]
+        if payload.get("forward_album_sources"):
+            binding["forward_album_sources"] = payload["forward_album_sources"]
     return job_id, trigger, binding
 
 

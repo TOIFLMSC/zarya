@@ -270,7 +270,7 @@ class DialogueEngine:
                 material_message = {key: value for key, value in message.items() if key != "voice"}
             post_source = payload.get("post_source") if payload.get("post_rebound") else None
             paired = payload.get("post_question")
-            album_sources = payload.get("forward_album_sources") if paired else None
+            album_sources = payload.get("forward_album_sources") if paired or post_source else None
             material = await resolve(
                 conn,
                 bot_id,

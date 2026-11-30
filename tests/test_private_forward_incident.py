@@ -118,7 +118,7 @@ async def test_private_forward_selects_text_from_a_later_album_item(tmp_path):
         ) == [(2,)]
 
 
-@pytest.mark.parametrize("when", ["during_choice", "after_choice"])
+@pytest.mark.parametrize("when", ["during_choice", "after_choice", "after_comment_edit"])
 async def test_private_forward_album_edit_invalidates_the_pending_decision(tmp_path, when):
     async with store_at(tmp_path) as store:
         await private_ready(store)
@@ -142,7 +142,7 @@ async def test_private_forward_album_edit_invalidates_the_pending_decision(tmp_p
 
         async def edit_caption():
             edited = dict(tail["message"], caption="После правки", edit_date=sent)
-            await store.ingest("999", "zarya_test", [{"update_id": 5, "edited_message": edited}])
+            await store.ingest("999", "zarya_test", [{"update_id": 6, "edited_message": edited}])
 
         async def edit_before_result(request):
             await edit_caption()
@@ -161,6 +161,9 @@ async def test_private_forward_album_edit_invalidates_the_pending_decision(tmp_p
                 "SELECT 1 FROM jobs WHERE json_extract(payload,'$.post_question') IS NOT NULL"
             )
             return
+        if when == "after_comment_edit":
+            edited = event(5, text="Проверь, пожалуйста", message_id=2, date=sent)["message"]
+            await store.ingest("999", "zarya_test", [{"update_id": 5, "edited_message": edited}])
         await edit_caption()
         await store.recover("999")
         dialogue = DialogueEngine(store, model)
