@@ -4,7 +4,43 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from zarya.vpn_bridge import Exchange, VpnBridge, private_owner
+from zarya.vpn_bridge import Event, Exchange, SwitchResult, VpnBridge, event_text, private_owner
+
+
+def test_switch_notice_reports_reachability_once():
+    event = Event(
+        id=1,
+        sequence=2,
+        at=1_800_000_000,
+        kind="switch.finished",
+        reason="switch_verified",
+        main="Warsaw",
+        target="Warsaw",
+        offer_id=1,
+        result=SwitchResult(health="up", rollback=False, readback=True, restore_to="Frankfurt"),
+    )
+    assert event_text(event) == (
+        "Проверила результат переключения VPN. Основной сервер — Warsaw. "
+        "Telegram и YouTube доступны через MAIN."
+    )
+    assert "Telegram и YouTube доступны через новый маршрут." in (
+        event_text(event.model_copy(update={"result": None})) or ""
+    )
+
+    rollback = event.model_copy(
+        update={
+            "reason": "rollback_unconfirmed",
+            "main": "Frankfurt",
+            "result": SwitchResult(
+                health="unknown", rollback=True, readback=True, restore_to="Frankfurt"
+            ),
+        }
+    )
+    assert event_text(rollback) == (
+        "Проверила результат переключения VPN. Основной сервер — Frankfurt. "
+        "Откат не подтверждён. Цель отката: Frankfurt. "
+        "Доступность Telegram и YouTube через MAIN не подтверждена."
+    )
 
 
 async def test_integrations_settings_and_preview(tmp_path):

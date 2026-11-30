@@ -140,6 +140,8 @@ def event_text(e: Event) -> str | None:
     }.get(e.reason, "")
     details = []
     if e.result and e.kind == "switch.finished":
+        if e.reason == "switch_verified":
+            reason = ""  # The structured result supplies the reachability sentence.
         if e.result.rollback:
             details.append(f"Цель отката: {e.result.restore_to}.")
         if not e.result.readback:
