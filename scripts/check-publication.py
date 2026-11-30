@@ -81,7 +81,10 @@ WEB_FILES = {
     "tsconfig.json",
     "vite.config.ts",
 }
-ASSET = "web/src/assets/zarya-avatar-v1.png"
+ASSETS = {
+    "web/src/assets/zarya-avatar-v1.png",
+    "web/src/assets/zarya.ico",
+}
 SECRETS = (
     re.compile(r"AGE-SECRET-KEY-1[0-9A-Z]{50,}"),
     re.compile(r"y[0-9]_[A-Za-z0-9_-]{35,}"),
@@ -94,7 +97,7 @@ SECRETS = (
 
 def allowed(path: str) -> bool:
     p = PurePosixPath(path)
-    if path in ROOT_FILES or path == ASSET:
+    if path in ROOT_FILES or path in ASSETS:
         return True
     if path.startswith("templates/pull-cd/"):
         return path.removeprefix("templates/pull-cd/") in PULL_CD_FILES
@@ -168,8 +171,8 @@ def private_chunks(raw: str, neutral: str) -> set[str]:
 def findings(path: str, raw: bytes, chunks: set[str]) -> list[str]:
     if not allowed(path):
         return ["path is outside the publication allowlist"]
-    if path == ASSET:
-        return []  # This deliberately selected portrait is reviewed separately.
+    if path in ASSETS:
+        return []  # Explicitly selected artwork is reviewed separately.
     try:
         text = decoded(raw.decode("utf-8-sig"), path)
     except UnicodeError:
