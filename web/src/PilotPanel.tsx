@@ -56,6 +56,8 @@ const names: Record<string, string> = {
   participant_summary: "Персональные сводки",
   task_state: "Состояние задач",
   context_preflight: "Проверка вместимости",
+  vpn_copy: "Уведомление VPN",
+  vpn_preview: "Предпросмотр VPN",
   context_count: "Подсчёт токенов API",
   research: "Поиск",
   asr: "Распознавание речи",

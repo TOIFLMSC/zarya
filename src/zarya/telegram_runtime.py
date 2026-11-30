@@ -36,6 +36,7 @@ from zarya.photos import MAX_BYTES, PhotoEngine
 from zarya.research import ResearchEngine
 from zarya.telegram_store import TelegramStore
 from zarya.vpn_bridge import VpnBridge, VpnTransport
+from zarya.vpn_copy import CONFIRM
 
 
 class Transport(Protocol):
@@ -120,9 +121,11 @@ class AiogramTransport:
         )
         return result.message_id
 
-    async def vpn_edit(self, chat: str, message: int, text: str, callback: str | None) -> None:
+    async def vpn_edit(
+        self, chat: str, message: int, text: str, callback: str | None, label: str = CONFIRM
+    ) -> None:
         keyboard = (
-            [[InlineKeyboardButton(text="Подтвердить переход", callback_data=callback)]]
+            [[InlineKeyboardButton(text=label, callback_data=callback)]]
             if callback
             else []
         )
@@ -361,6 +364,10 @@ class TelegramRuntime:
                 await self.photos.recover(bot_id)
                 self.tasks.append(asyncio.create_task(self.photo_worker(bot_id), name="photos"))
             self.tasks.extend([asyncio.create_task(self.work(bot_id), name="telegram-worker")])
+            if self.vpn and self.vpn.copy.adapter:
+                self.tasks.append(
+                    asyncio.create_task(self.vpn_copy_worker(bot_id), name="vpn-copy")
+                )
             if self.dialogue:
                 self.tasks.append(
                     asyncio.create_task(self.typing_worker(bot_id), name="telegram-typing")
@@ -459,6 +466,12 @@ class TelegramRuntime:
             raise
         except Exception:
             self.connection, self.error = "failed", "worker_failed"
+
+    async def vpn_copy_worker(self, bot_id: str) -> None:
+        assert self.vpn
+        while self.connection not in {"failed", "blocked"}:
+            if not await self.vpn.copy.work(bot_id):
+                await asyncio.sleep(0.2)
 
     async def deliver_vpn(self, bot_id: str) -> bool:
         if (

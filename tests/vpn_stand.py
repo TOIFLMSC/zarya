@@ -49,7 +49,7 @@ class TelegramStand:
         self.save()
         return message
 
-    async def vpn_edit(self, chat, message, text, callback):
+    async def vpn_edit(self, chat, message, text, callback, label="Подтвердить переход"):
         if self.offline:
             raise TimeoutError
         self.record["calls"].append(

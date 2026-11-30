@@ -13,6 +13,7 @@ WITH calls AS (
  SELECT c.id,c.model,c.state,c.created_at,c.latency_ms,c.cost_usd,c.search_cost_usd,
  c.error_code,c.settings_version,
  CASE WHEN c.context_count_run_id IS NOT NULL THEN 'context_count'
+ WHEN c.operation IN ('vpn_copy','vpn_preview') THEN c.operation
  WHEN c.operation='preflight' THEN 'context_preflight'
  WHEN c.avatar_run_id IS NOT NULL THEN 'avatar'
  WHEN c.research_run_id IS NOT NULL THEN 'research'
@@ -22,7 +23,8 @@ WITH calls AS (
  WHEN c.task_state_id IS NOT NULL THEN 'task_state'
  WHEN c.media_run_id IS NOT NULL THEN CASE WHEN c.operation='asr' THEN 'asr' ELSE 'video' END
  WHEN d.mode='paid' THEN 'replay' WHEN d.id IS NOT NULL THEN 'dialogue' ELSE 'other' END task,
- COALESCE(d.bot_id,p.bot_id,m.bot_id,r.bot_id,v.bot_id,a.bot_id,s.bot_id,t.bot_id,e.bot_id,'')
+ COALESCE(c.integration_bot_id,d.bot_id,p.bot_id,m.bot_id,r.bot_id,v.bot_id,a.bot_id,
+          s.bot_id,t.bot_id,e.bot_id,'')
  bot_id,
  COALESCE(d.chat_id,p.chat_id,m.chat_id,r.chat_id,v.chat_id,a.chat_id,s.chat_id,t.chat_id,e.chat_id,'')
  chat_id,
@@ -44,7 +46,8 @@ WITH calls AS (
  LEFT JOIN avatar_runs a ON a.id=c.avatar_run_id
  LEFT JOIN jobs j ON j.id=c.job_id LEFT JOIN events e ON e.id=j.event_id
 ), selected AS (SELECT * FROM calls WHERE created_at>=? AND created_at<=?
- AND (?='' OR bot_id=?) AND (?='all' OR scope=?) AND (?='' OR chat_id=?))
+ AND (?='' OR bot_id=? OR (bot_id='' AND task='vpn_preview'))
+ AND (?='all' OR scope=?) AND (?='' OR chat_id=?))
 """
 
 PILOT_CASES = [

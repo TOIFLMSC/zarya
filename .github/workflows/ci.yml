@@ -38,22 +38,21 @@ jobs:
         timeout-minutes: 6
         run: |
           if ! command -v ffmpeg || ! command -v ffprobe; then
-            ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
-            sudo sed -i -E \
-              -e 's|mirror[+]file:/etc/apt/apt-mirrors[.]txt|https://archive.ubuntu.com/ubuntu|g' \
-              -e 's|https?://azure[.]archive[.]ubuntu[.]com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
-              -e 's|http://security[.]ubuntu[.]com/ubuntu|https://security.ubuntu.com/ubuntu|g' \
-              "$ubuntu_sources"
-            apt_options=(
-              -o "Dir::Etc::SourceList=$ubuntu_sources"
-              -o Dir::Etc::SourceParts=/dev/null
-              -o Acquire::Languages=none
-              -o Acquire::Retries=1
-              -o Acquire::http::Timeout=15
-              -o Acquire::https::Timeout=15
-            )
-            sudo apt-get "${apt_options[@]}" update --error-on=any
-            sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg
+            # A pinned static build keeps the test runner independent of Ubuntu mirror availability.
+            ffmpeg_build=ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-8.1
+            ffmpeg_release=autobuild-2026-11-30-12-45
+            ffmpeg_sha256=3bd3f0fbc19de29dc1ab395ca8539cd4f202d6a95be6a7ff7a8e2ddb966f92da
+            ffmpeg_dir="$RUNNER_TEMP/zarya-ffmpeg"
+            mkdir -p "$ffmpeg_dir"
+            archive="$ffmpeg_dir/$ffmpeg_build.tar.xz"
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --retry 2 --retry-max-time 90 --max-time 60 --output "$archive" \
+              "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$ffmpeg_release/$ffmpeg_build.tar.xz"
+            printf '%s  %s\n' "$ffmpeg_sha256" "$archive" | sha256sum --check --strict
+            tar -xJf "$archive" --strip-components=2 -C "$ffmpeg_dir" -- \
+              "$ffmpeg_build/bin/ffmpeg" "$ffmpeg_build/bin/ffprobe"
+            export PATH="$ffmpeg_dir:$PATH"
+            echo "$ffmpeg_dir" >> "$GITHUB_PATH"
           fi
           ffmpeg -version
           ffprobe -version
