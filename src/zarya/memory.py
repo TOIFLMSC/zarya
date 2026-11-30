@@ -609,6 +609,8 @@ class MemoryEngine:
             return None, None
         job_id, payload_json, grant, update_json, *_ = job
         payload = json.loads(payload_json)
+        if payload.get("route") == "forward_relation":
+            return None, None
         access = await self.db.one(
             "SELECT 1 FROM telegram_access WHERE bot_id=? AND scope=? AND subject_id=? "
             "AND version=? AND state='approved' "

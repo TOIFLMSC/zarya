@@ -6,6 +6,7 @@ from test_dialogue import private_ready, run_one
 from test_media import engines, media_event, process
 from test_photos import PhotoTransport, VisionModel, analyze, photo
 from test_research import Fetch, ResearchModel, research_ready
+from test_rich_forwards import ForwardRelationModel, choose_forward_relation
 from test_source_material import deliver
 from test_telegram import event, store_at
 
@@ -24,12 +25,12 @@ async def test_private_question_and_forwarded_video_caption_share_one_factcheck(
         await private_ready(store)
         dialogue, media, speech, _ = engines(store, tmp_path)
         model = ResearchModel()
-        dialogue.adapter = model
+        dialogue.adapter = ForwardRelationModel("together", adapter=model)
         dialogue.research = research = ResearchEngine(store, model, Fetch())
         await store.ingest("999", "zarya_test", [event(2, text=QUESTION)])
-        assert await dialogue.claim("999") is None
         post = media_event(3, "video", caption=CAPTION, forward_origin={"type": "channel"})
         await store.ingest("999", "zarya_test", [post])
+        await choose_forward_relation(dialogue)
         assert await dialogue.claim("999") == {"skip": True}
         work = await research.claim("999")
         assert work["question"] == QUESTION
@@ -101,6 +102,7 @@ async def test_captioned_album_keeps_one_factcheck_and_both_video_items(tmp_path
     async with store_at(tmp_path) as store:
         await private_ready(store)
         dialogue, media, _, _ = engines(store, tmp_path)
+        dialogue.adapter = ForwardRelationModel("together", adapter=dialogue.adapter)
         dialogue.research = research = ResearchEngine(store, ResearchModel(), Fetch())
         forward = {"type": "channel"}
         await store.ingest(
@@ -114,6 +116,7 @@ async def test_captioned_album_keeps_one_factcheck_and_both_video_items(tmp_path
                 media_event(4, "video", forward_origin=forward, media_group_id="a"),
             ],
         )
+        await choose_forward_relation(dialogue)
         assert await dialogue.claim("999") == {"skip": True}
         work = await research.claim("999")
         assert work["question"] == QUESTION and CAPTION in work["material"]
@@ -132,7 +135,7 @@ async def test_caption_search_runs_before_photo_processing(tmp_path, paired):
         await private_ready(store)
         dialogue, _, _, _ = engines(store, tmp_path)
         model = ResearchModel()
-        dialogue.adapter = model
+        dialogue.adapter = ForwardRelationModel("together", adapter=model)
         dialogue.research = research = ResearchEngine(store, model, Fetch())
         dialogue.photos = photos = PhotoEngine(store, VisionModel(), tmp_path)
         post = photo(3 if paired else 2, caption=CAPTION)
@@ -143,6 +146,9 @@ async def test_caption_search_runs_before_photo_processing(tmp_path, paired):
             updates = [post, event(3, text=QUESTION, reply_to_message={"message_id": 2})]
         await store.ingest("999", "zarya_test", updates)
         assert await photos.claim("999") is None
+        if paired:
+            await choose_forward_relation(dialogue)
+            assert await photos.claim("999") is None
         assert await dialogue.claim("999") == {"skip": True}
         work = await research.claim("999")
         assert work["material"] == CAPTION

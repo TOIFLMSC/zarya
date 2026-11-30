@@ -7,7 +7,15 @@ import time
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from zarya import behavior, context_budget, message_batches, message_links, timings, verbatim_quote
+from zarya import (
+    behavior,
+    context_budget,
+    message_batches,
+    message_links,
+    private_forward,
+    timings,
+    verbatim_quote,
+)
 from zarya.avatar_logic import AVATAR_WAIT
 from zarya.avatar_logic import valid as avatar_valid
 from zarya.dialogue_logic import (
@@ -63,7 +71,10 @@ PENDING_DIALOGUE = (
     "FROM jobs j JOIN events e ON e.id=j.event_id "
     "LEFT JOIN text_batches b ON b.job_id=j.id "
     "WHERE e.bot_id=? AND COALESCE(b.ready_at,json_extract(j.payload,'$.post_wait_until'),0)<=? "
-    "AND j.kind='telegram' AND j.state='pending' AND "
+    "AND j.kind IN ('telegram','forward_relation') AND j.state='pending' AND "
+    "NOT "
+    + private_forward.WAIT
+    + "AND "
     "NOT "
     + PHOTO_WAIT
     + "AND NOT "
@@ -140,6 +151,24 @@ class DialogueEngine:
                 return {"skip": True}
             settings_row = await row(conn, "SELECT version,document FROM settings WHERE id=1", ())
             settings = Settings.model_validate_json(settings_row[1])
+            if payload.get("route") == private_forward.KIND:
+                return await private_forward.claim(
+                    conn,
+                    {
+                        **payload,
+                        "bot_id": bot_id,
+                        "job_id": job_id,
+                        "access_version": access_version,
+                        "skip": False,
+                    },
+                    settings.model,
+                    settings_row[0],
+                    enabled=(
+                        self.adapter is not None
+                        and settings.dialogue_enabled
+                        and time.time() - datetime.fromisoformat(created_at).timestamp() <= 600
+                    ),
+                )
             trigger = payload.get("trigger", "legacy")
             if trigger == "shared_post":
                 trigger = "private"
@@ -1313,6 +1342,24 @@ class DialogueEngine:
 
     async def execute(self, work: dict[str, Any]) -> None:
         if self.adapter is None:
+            return
+        if work.get("route") == private_forward.KIND:
+            async with self.store.gate, self.db.transaction() as conn:
+                setting = await row(conn, "SELECT document FROM settings WHERE id=1", ())
+                job = await row(conn, "SELECT state FROM jobs WHERE id=?", (work["job_id"],))
+                if (
+                    not job
+                    or job[0] != "running"
+                    or not Settings.model_validate_json(setting[0]).dialogue_enabled
+                    or not await private_forward.messages(conn, work)
+                ):
+                    await private_forward.finish(
+                        conn, work, False, ModelResult(state="cancelled", error="source_changed"), 0
+                    )
+                    return
+            together, result, latency = await private_forward.decide(self.adapter, work["request"])
+            async with self.store.gate, self.db.transaction() as conn:
+                await private_forward.finish(conn, work, together, result, latency)
             return
         started = time.monotonic()
         measured = work.setdefault("timings", {})

@@ -8,7 +8,7 @@ from typing import Any
 
 import aiosqlite
 
-from zarya import message_batches, timings
+from zarya import message_batches, private_forward, timings
 from zarya.avatar_logic import AVATAR_WAIT
 from zarya.avatar_logic import purge as purge_avatars
 from zarya.avatar_logic import valid as avatar_valid
@@ -125,6 +125,11 @@ async def pending_edit(
     binding: dict[str, Any] = {}
     if payload.get("no_continuation"):
         binding["no_continuation"] = True
+    if payload.get("forward_relation_id") and (
+        relation := await private_forward.editable_relation(conn, job_id)
+    ):
+        binding["forward_relation_id"] = relation
+        binding["original_job_id"] = payload.get("original_job_id", job_id)
     if (
         trigger == "reply"
         and payload.get("scope") == "group"
@@ -216,8 +221,11 @@ class TelegramStore:
             )
             await conn.execute(
                 "UPDATE model_calls SET state='unknown',error_code='interrupted' "
-                "WHERE state='started' AND run_id IN (SELECT id FROM dialogue_runs WHERE bot_id=?)",
-                (bot_id,),
+                "WHERE state='started' AND (run_id IN "
+                "(SELECT id FROM dialogue_runs WHERE bot_id=?) "
+                "OR operation='forward_relation' AND job_id IN (SELECT j.id FROM jobs j "
+                "JOIN events e ON e.id=j.event_id WHERE e.bot_id=?))",
+                (bot_id, bot_id),
             )
             await conn.execute(
                 "UPDATE jobs SET state='unknown' WHERE state='running' AND id IN "
@@ -613,7 +621,7 @@ class TelegramStore:
                         await preceding_forward_question(
                             conn, bot_id, subject, access[1], message, now, group_address
                         )
-                        if can_pair_post and not album_leader
+                        if scope == "group" and can_pair_post and not album_leader
                         else None
                     )
                     if (
@@ -624,12 +632,14 @@ class TelegramStore:
                     ):
                         # A share without a question cannot supersede an unrelated request.
                         trigger = "shared_post"
-                    if album_tail and scope == "group" and await row(
+                    if album_tail and await row(
                         conn,
                         "SELECT 1 FROM photo_batches WHERE bot_id=? AND chat_id=? "
-                        "AND access_version=? AND album_key=? AND request_job_id=? "
+                        "AND scope=? AND access_version=? AND album_key=? "
+                        "AND CASE WHEN scope='private' THEN leader_job_id "
+                        "ELSE request_job_id END=? "
                         "AND state='queued'",
-                        (bot_id, subject, access[1], f"album:{album}", album_tail[0]),
+                        (bot_id, subject, scope, access[1], f"album:{album}", album_tail[0]),
                     ):
                         await admit(
                             conn, bot_id, subject, scope, access[1], event_id, message,
@@ -818,7 +828,8 @@ class TelegramStore:
                             continue
                     if (
                         can_pair_post
-                        and (scope == "private" or trigger in GROUP_FORWARD_TRIGGERS)
+                        and scope == "group"
+                        and trigger in GROUP_FORWARD_TRIGGERS
                         and not explicit_reply(message)
                         and waits_for_forward(message, now, group_address)
                     ):
@@ -860,10 +871,26 @@ class TelegramStore:
                         "VALUES ('telegram',?,'pending',?,?,?)",
                         (event_id, json.dumps(payload), stamp(), access[1]),
                     )
+                    job_id = job_cursor.lastrowid
+                    assert job_id is not None
                     if batch:
                         await conn.execute(
                             "UPDATE photo_batches SET leader_job_id=? WHERE id=?",
-                            (job_cursor.lastrowid, batch),
+                            (job_id, batch),
+                        )
+                    if replacement and (relation := replacement[2].get("forward_relation_id")):
+                        await private_forward.replace_comment(
+                            conn, relation, job_id, event_id, message["message_id"]
+                        )
+                    if can_pair_post and scope == "private":
+                        await private_forward.admit(
+                            conn,
+                            bot_id,
+                            subject,
+                            access[1],
+                            job_id,
+                            event_id,
+                            message,
                         )
             await conn.execute(
                 "INSERT INTO telegram_state(bot_id,next_offset,last_received) VALUES (?,?,?) "
@@ -902,7 +929,7 @@ class TelegramStore:
             await conn.execute(
                 "UPDATE jobs SET state='running',attempts=attempts+1 WHERE id=?", (job_id,)
             )
-            if payload["service_reply"]:
+            if payload.get("service_reply"):
                 # Stage 2 transport check; no model or conversational reply yet.
                 outgoing = {
                     "text": "Доступ разрешён. Я на связи! Диалог с ИИ появится на следующем этапе.",

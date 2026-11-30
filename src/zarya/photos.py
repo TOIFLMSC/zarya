@@ -13,6 +13,7 @@ from typing import Any, Protocol
 from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from zarya import private_forward
 from zarya.models import Settings
 from zarya.openai_adapter import ModelAdapter, ModelResult, estimate_cost, pricing_profile
 from zarya.photo_logic import PHOTO_REASONING, admit
@@ -168,6 +169,10 @@ class PhotoEngine:
                 "COALESCE(settings_version,(SELECT version FROM settings WHERE id="
                 "1)) "
                 "FROM photo_batches b WHERE b.bot_id=? AND b.state='queued' AND b.collect_until<=? "
+                "AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id=b.leader_job_id "
+                "AND j.state='pending' AND ("
+                + private_forward.WAIT
+                + "OR json_extract(j.payload,'$.post_text_first')=1)) "
                 "AND NOT EXISTS (SELECT 1 FROM photo_items i JOIN jobs j ON j.access_version="
                 "b.access_version JOIN events e ON e.id=j.event_id AND e.bot_id=b.bot_id "
                 "AND e.chat_id=b.chat_id WHERE i.batch_id=b.id AND j.state='pending' "
