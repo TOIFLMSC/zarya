@@ -269,6 +269,8 @@ class DialogueEngine:
                 # Own spoken reply is a question about its reply-chain, not a new post.
                 material_message = {key: value for key, value in message.items() if key != "voice"}
             post_source = payload.get("post_source") if payload.get("post_rebound") else None
+            paired = payload.get("post_question")
+            album_sources = payload.get("forward_album_sources") if paired else None
             material = await resolve(
                 conn,
                 bot_id,
@@ -277,8 +279,9 @@ class DialogueEngine:
                 material_message,
                 post_source=post_source,
                 post_members=payload.get("post_members") if post_source else None,
+                expected_album_sources=album_sources,
             )
-            paired = payload.get("post_question")
+            album_changed = bool(album_sources and material["unavailable"])
             if paired:
                 accepted_question = await accepted(
                     conn, bot_id, chat_id, access_version, paired["message_id"]
@@ -311,7 +314,7 @@ class DialogueEngine:
             post_unreadable = (
                 should_answer
                 and not payload.get("service_reply")
-                and not message_requests_permalink(message)
+                and (album_changed or not message_requests_permalink(message))
                 and (
                     forwarded_post
                     or payload["scope"] == "private" and needs_forwarded_text(message)
@@ -324,7 +327,10 @@ class DialogueEngine:
             if post_unreadable:
                 payload["service_reply"] = True
                 payload["service_text"] = (
-                    "Не получилось прочитать пересланный пост. "
+                    "Подпись к пересланному посту изменилась или стала недоступна. "
+                    "Пришли актуальный пост, и я отвечу по нему."
+                    if album_changed
+                    else "Не получилось прочитать пересланный пост. "
                     "Пришли его текст, и я отвечу по нему."
                 )
                 should_answer, behavior_state = False, None

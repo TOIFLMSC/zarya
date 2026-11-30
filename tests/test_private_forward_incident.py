@@ -1,6 +1,7 @@
 import json
 import time
 
+import pytest
 from test_dialogue import drain, private_ready
 from test_media import media_event
 from test_photos import PhotoTransport, VisionModel, analyze, photo
@@ -117,7 +118,8 @@ async def test_private_forward_selects_text_from_a_later_album_item(tmp_path):
         ) == [(2,)]
 
 
-async def test_private_forward_album_edit_invalidates_the_pending_decision(tmp_path):
+@pytest.mark.parametrize("when", ["during_choice", "after_choice"])
+async def test_private_forward_album_edit_invalidates_the_pending_decision(tmp_path, when):
     async with store_at(tmp_path) as store:
         await private_ready(store)
         model = ForwardRelationModel("together")
@@ -138,24 +140,39 @@ async def test_private_forward_album_edit_invalidates_the_pending_decision(tmp_p
         )
         generate = model.generate
 
-        async def edit_before_result(request):
+        async def edit_caption():
             edited = dict(tail["message"], caption="После правки", edit_date=sent)
             await store.ingest("999", "zarya_test", [{"update_id": 5, "edited_message": edited}])
+
+        async def edit_before_result(request):
+            await edit_caption()
             return await generate(request)
 
-        model.generate = edit_before_result
+        if when == "during_choice":
+            model.generate = edit_before_result
         await choose_forward_relation(dialogue)
         (request,) = model.relations
         assert json.loads(request["input"])["forward"]["text"] == "До правки"
-        assert (
-            await store.db.one(
-                "SELECT COUNT(*) FROM jobs "
-                "WHERE json_extract(payload,'$.post_question') IS NOT NULL"
-            )
-        ) == (0,)
         assert await store.db.one(
             "SELECT state FROM model_calls WHERE operation='forward_relation'"
         ) == ("completed",)
+        if when == "during_choice":
+            assert not await store.db.one(
+                "SELECT 1 FROM jobs WHERE json_extract(payload,'$.post_question') IS NOT NULL"
+            )
+            return
+        await edit_caption()
+        await store.recover("999")
+        dialogue = DialogueEngine(store, model)
+        dialogue.research = ResearchEngine(store, ResearchModel(), Fetch())
+        await drain(dialogue)
+        assert not model.calls
+        assert len(model.relations) == 1
+        assert not await store.db.one("SELECT 1 FROM research_runs")
+        ((raw_reply,),) = await store.db.all("SELECT payload FROM outbox")
+        reply = json.loads(raw_reply)
+        assert reply["reply_id"] == 2
+        assert "подпись" in reply["text"].lower() and "изменилась" in reply["text"]
 
 
 async def test_transport_only_consumes_forward_relation_and_reaches_service_job(tmp_path):

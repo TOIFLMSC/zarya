@@ -343,8 +343,9 @@ async def finish(
     ref = {key: comment[key] for key in ("message_id", "event_id")}
     await conn.execute(
         "UPDATE jobs SET payload=json_set(payload,'$.post_question',json(?),"
-        "'$.post_text_first',json('true'),'$.trigger','private') WHERE id=?",
-        (json.dumps(ref), post["job_id"]),
+        "'$.forward_album_sources',json(?),'$.post_text_first',json('true'),"
+        "'$.trigger','private') WHERE id=?",
+        (json.dumps(ref), json.dumps(work.get("album_sources", [])), post["job_id"]),
     )
     await conn.execute(
         "UPDATE model_calls SET request_job_id=? WHERE job_id=? AND operation=?",
