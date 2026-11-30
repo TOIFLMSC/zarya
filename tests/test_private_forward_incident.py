@@ -2,6 +2,7 @@ import json
 import time
 
 from test_dialogue import drain, private_ready
+from test_media import media_event
 from test_photos import PhotoTransport, VisionModel, analyze, photo
 from test_research import Fetch, ResearchModel
 from test_rich_forwards import ForwardRelationModel, choose_forward_relation
@@ -89,6 +90,72 @@ async def test_independent_private_forward_collects_its_photo_album_once(tmp_pat
         assert await store.db.all(
             "SELECT json_extract(payload,'$.reply_id') FROM outbox ORDER BY id"
         ) == [(2,), (3,)]
+
+
+async def test_private_forward_selects_text_from_a_later_album_item(tmp_path):
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        model = ForwardRelationModel("together")
+        dialogue = DialogueEngine(store, model)
+        sent = int(time.time())
+        caption = "В отчёте регулятора говорится о внебалансовых обязательствах."
+        first = photo(3, album="report")
+        second = photo(4, album="report", caption=caption, file="second")
+        for post in (first, second):
+            post["message"].update(date=sent, forward_origin={"type": "channel"})
+        await store.ingest(
+            "999",
+            "zarya_test",
+            [event(2, text="Правда ли, что об этом сказано в отчёте?", date=sent), first, second],
+        )
+        await choose_forward_relation(dialogue)
+        (request,) = model.relations
+        assert json.loads(request["input"])["forward"] == {"message_id": 3, "text": caption}
+        await drain(dialogue)
+        assert await store.db.all(
+            "SELECT json_extract(payload,'$.reply_id') FROM outbox ORDER BY id"
+        ) == [(2,)]
+
+
+async def test_private_forward_album_edit_invalidates_the_pending_decision(tmp_path):
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        model = ForwardRelationModel("together")
+        dialogue = DialogueEngine(store, model)
+        sent = int(time.time())
+        forward = {"type": "channel"}
+        first = media_event(3, "video", date=sent, media_group_id="video", forward_origin=forward)
+        tail = media_event(
+            4,
+            "video",
+            date=sent,
+            media_group_id="video",
+            forward_origin=forward,
+            caption="До правки",
+        )
+        await store.ingest(
+            "999", "zarya_test", [event(2, text="Проверь это", date=sent), first, tail]
+        )
+        generate = model.generate
+
+        async def edit_before_result(request):
+            edited = dict(tail["message"], caption="После правки", edit_date=sent)
+            await store.ingest("999", "zarya_test", [{"update_id": 5, "edited_message": edited}])
+            return await generate(request)
+
+        model.generate = edit_before_result
+        await choose_forward_relation(dialogue)
+        (request,) = model.relations
+        assert json.loads(request["input"])["forward"]["text"] == "До правки"
+        assert (
+            await store.db.one(
+                "SELECT COUNT(*) FROM jobs "
+                "WHERE json_extract(payload,'$.post_question') IS NOT NULL"
+            )
+        ) == (0,)
+        assert await store.db.one(
+            "SELECT state FROM model_calls WHERE operation='forward_relation'"
+        ) == ("completed",)
 
 
 async def test_transport_only_consumes_forward_relation_and_reaches_service_job(tmp_path):

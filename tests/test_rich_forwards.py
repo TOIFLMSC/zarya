@@ -172,7 +172,7 @@ async def test_comment_edit_preserves_the_independent_forward(tmp_path, stage):
         assert "selected_material" not in received[2]
         assert received[3]["selected_material"]["messages"][0]["text"] == BODY
         assert await store.db.all(
-            "SELECT json_extract(payload,'$.reply_id') AS target FROM outbox ORDER BY target"
+            "SELECT json_extract(payload,'$.reply_id') FROM outbox ORDER BY id"
         ) == [(2,), (3,)]
 
 

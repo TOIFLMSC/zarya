@@ -74,6 +74,8 @@ PENDING_DIALOGUE = (
     "AND j.kind IN ('telegram','forward_relation') AND j.state='pending' AND "
     "NOT "
     + private_forward.WAIT
+    + "AND NOT "
+    + private_forward.WAIT_FOR_EDITED_COMMENT
     + "AND "
     "NOT "
     + PHOTO_WAIT
@@ -1351,7 +1353,7 @@ class DialogueEngine:
                     not job
                     or job[0] != "running"
                     or not Settings.model_validate_json(setting[0]).dialogue_enabled
-                    or not await private_forward.messages(conn, work)
+                    or not await private_forward.sources_current(conn, work)
                 ):
                     await private_forward.finish(
                         conn, work, False, ModelResult(state="cancelled", error="source_changed"), 0

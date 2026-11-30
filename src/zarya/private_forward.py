@@ -10,14 +10,20 @@ import aiosqlite
 
 from zarya.dialogue_logic import explicit_reply, topic_id
 from zarya.openai_adapter import ModelAdapter, ModelResult, estimate_cost, pricing_profile
-from zarya.source_material import FORWARD_QUESTION_WAIT, accepted, one
-from zarya.telegram_content import content_text, forwarded
+from zarya.source_material import FORWARD_QUESTION_WAIT, accepted, album_message_ids, one
+from zarya.source_material import valid as valid_sources
+from zarya.telegram_content import CONTENT_LIMIT, content_text, forwarded
 
 KIND = "forward_relation"
 WAIT = (
     "EXISTS (SELECT 1 FROM jobs relation WHERE relation.id="
     "json_extract(j.payload,'$.forward_relation_id') "
     "AND relation.kind='forward_relation' AND relation.state IN ('pending','running')) "
+)
+WAIT_FOR_EDITED_COMMENT = (
+    "EXISTS (SELECT 1 FROM jobs comment WHERE comment.id="
+    "json_extract(j.payload,'$.edited_forward_comment_job_id') "
+    "AND comment.state IN ('pending','running')) "
 )
 POLICY = (
     "У тебя две соседние входящие реплики одной личной беседы. "
@@ -140,9 +146,11 @@ async def replace_comment(
     if not current or current[0] != post["event_id"]:
         return
     await conn.execute(
-        "UPDATE jobs SET state='pending' WHERE id=? AND event_id=? AND access_version=? "
+        "UPDATE jobs SET state='pending',"
+        "payload=json_set(payload,'$.edited_forward_comment_job_id',?) "
+        "WHERE id=? AND event_id=? AND access_version=? "
         "AND attempts=0 AND state IN ('pending','cancelled')",
-        (post["job_id"], post["event_id"], grant),
+        (job, post["job_id"], post["event_id"], grant),
     )
     await conn.execute(
         "UPDATE jobs SET state=CASE "
@@ -174,8 +182,47 @@ async def messages(
         )
         if not active or not source or source[0] != ref["event_id"]:
             return None
-        current[name] = {"message_id": ref["message_id"], "text": content_text(source[1])}
+        current[name] = source[1]
     return current
+
+
+async def append_album_text(
+    conn: aiosqlite.Connection, work: dict[str, Any], forward: dict[str, Any]
+) -> str:
+    text = content_text(forward)
+    if not (album := forward.get("media_group_id")):
+        return text
+    bot, chat, grant = work["bot_id"], work["chat_id"], work["access_version"]
+    sender = forward.get("from", {}).get("id")
+    thread = topic_id(forward)
+    refs: list[dict[str, int]] = []
+    work["album_sources"] = refs
+    for message_id in await album_message_ids(conn, bot, chat, grant, str(album)):
+        separator = "\n\n" if text else ""
+        remaining = CONTENT_LIMIT - len(text) - len(separator)
+        if remaining <= 0:
+            break
+        if message_id == forward["message_id"]:
+            continue
+        sibling = await accepted(conn, bot, chat, grant, message_id)
+        if not sibling:
+            continue
+        event_id, message = sibling
+        if topic_id(message) != thread or message.get("from", {}).get("id") != sender:
+            continue
+        if snippet := content_text(message, remaining).strip():
+            refs.append({"message_id": message_id, "event_id": event_id})
+            text += separator + snippet
+    return text
+
+
+async def sources_current(conn: aiosqlite.Connection, work: dict[str, Any]) -> bool:
+    if not await messages(conn, work):
+        return False
+    refs = work.get("album_sources")
+    return not refs or await valid_sources(
+        conn, work["bot_id"], work["chat_id"], work["access_version"], refs
+    )
 
 
 async def claim(
@@ -186,10 +233,20 @@ async def claim(
     *,
     enabled: bool,
 ) -> dict[str, Any]:
-    data = await messages(conn, work) if enabled else None
-    if not data:
+    pair = await messages(conn, work) if enabled else None
+    if not pair:
         await conn.execute("UPDATE jobs SET state='done' WHERE id=?", (work["job_id"],))
         return {"skip": True}
+    data = {
+        "comment": {
+            "message_id": pair["comment"]["message_id"],
+            "text": content_text(pair["comment"]),
+        },
+        "forward": {
+            "message_id": pair["forward"]["message_id"],
+            "text": await append_album_text(conn, work, pair["forward"]),
+        },
+    }
     await conn.execute(
         "UPDATE jobs SET state='running',attempts=attempts+1 WHERE id=?", (work["job_id"],)
     )
@@ -280,7 +337,7 @@ async def finish(
         ),
     )
     cur = await conn.execute("UPDATE jobs SET state='done' WHERE id=? AND state='running'", (job,))
-    if cur.rowcount != 1 or not together or not await messages(conn, work):
+    if cur.rowcount != 1 or not together or not await sources_current(conn, work):
         return
     comment, post = work["comment"], work["forward"]
     ref = {key: comment[key] for key in ("message_id", "event_id")}
