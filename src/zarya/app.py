@@ -267,6 +267,7 @@ def create_app(
         lock = FileLock(config.data_dir / "instance.lock", timeout=0)
         with lock:
             await db.open()
+            await vpn_copy.recover()
             try:
                 await db.initialize_configuration(prompts)
                 if await db.admin_hash() is None:
@@ -547,7 +548,9 @@ def create_app(
             sample = sample_copy(body.sample)
             if body.style == "zarya":
                 settings = (await db.settings()).settings
-                sample = await vpn_copy.generate(sample, settings, WAIT_SECONDS)
+                sample = await vpn_copy.generate(
+                    sample, settings, WAIT_SECONDS, "vpn_preview", behavior_bot()
+                )
             return sample._asdict()
 
     @app.get("/api/behavior", dependencies=[Depends(authenticated)])

@@ -365,7 +365,9 @@ class TelegramRuntime:
                 self.tasks.append(asyncio.create_task(self.photo_worker(bot_id), name="photos"))
             self.tasks.extend([asyncio.create_task(self.work(bot_id), name="telegram-worker")])
             if self.vpn and self.vpn.copy.adapter:
-                self.tasks.append(asyncio.create_task(self.vpn_copy_worker(), name="vpn-copy"))
+                self.tasks.append(
+                    asyncio.create_task(self.vpn_copy_worker(bot_id), name="vpn-copy")
+                )
             if self.dialogue:
                 self.tasks.append(
                     asyncio.create_task(self.typing_worker(bot_id), name="telegram-typing")
@@ -465,10 +467,10 @@ class TelegramRuntime:
         except Exception:
             self.connection, self.error = "failed", "worker_failed"
 
-    async def vpn_copy_worker(self) -> None:
+    async def vpn_copy_worker(self, bot_id: str) -> None:
         assert self.vpn
         while self.connection not in {"failed", "blocked"}:
-            if not await self.vpn.copy.work():
+            if not await self.vpn.copy.work(bot_id):
                 await asyncio.sleep(0.2)
 
     async def deliver_vpn(self, bot_id: str) -> bool:

@@ -206,10 +206,15 @@ class VpnBridge:
                 raise ExchangeConflict
             if prefs.enabled and prefs.awaiting_snapshot:
                 await conn.execute(
-                    "UPDATE vpn_preferences SET awaiting_snapshot=0,suppress_through=? WHERE id=1",
-                    (s.event_head,),
+                    "UPDATE vpn_preferences SET awaiting_snapshot=0,suppress_through=?,"
+                    "suppress_source=? WHERE id=1",
+                    (s.event_head, self.source),
                 )
-                prefs = prefs._replace(awaiting_snapshot=False, suppress_through=s.event_head)
+                prefs = prefs._replace(
+                    awaiting_snapshot=False, suppress_through=s.event_head,
+                    suppress_source=self.source,
+                )
+            suppressed = prefs.suppress_through if prefs.suppress_source == self.source else 0
             for event in req.events:
                 if event.id <= ack:
                     continue
@@ -220,7 +225,7 @@ class VpnBridge:
                     (self.source, event.id, event.offer_id, event.kind, event.model_dump_json()),
                 )
                 text = event_text(event)
-                if text is not None and prefs.enabled and event.id > prefs.suppress_through:
+                if text is not None and prefs.enabled and event.id > suppressed:
                     await self._notice(conn, f"event:{event.id}", req.owner, None, text)
                 if event.kind == "offer.accepted" and event.command:
                     await self._finish_command(
@@ -256,6 +261,8 @@ class VpnBridge:
                     "ORDER BY rowid LIMIT 1",
                     (self.source, req.owner, now, prefs.generation),
                 )
+                if command:
+                    await conn.execute("UPDATE vpn_commands SET issued=1 WHERE id=?", (command[0],))
         fields = ("id", "owner", "offer_id", "revision", "expires")
         return {"ack": ack, "command": dict(zip(fields, command, strict=True)) if command else None}
 
@@ -318,10 +325,12 @@ class VpnBridge:
         )
         return {
             "received": item[0] if item else None,
-            "fresh": bool(fresh and not prefs.awaiting_snapshot),
+            "fresh": fresh,
             "main": snapshot.main if snapshot else None,
             "health": snapshot.health if snapshot else None,
-            "writable": snapshot.writable if fresh and snapshot else None,
+            "writable": (
+                snapshot.writable if fresh and snapshot and not prefs.awaiting_snapshot else None
+            ),
         }
 
     async def callback(self, conn: aiosqlite.Connection, bot: str, q: dict[str, Any]) -> str:
@@ -354,8 +363,8 @@ class VpnBridge:
         pending = await one(
             conn,
             "SELECT 1 FROM vpn_commands WHERE source=? AND bot=? AND owner=? AND offer_id=? "
-            "AND revision=? AND result IS NULL AND expires>?",
-            (self.source, bot, owner, *item, now),
+            "AND revision=? AND result IS NULL AND expires>? AND (generation=? OR issued=1)",
+            (self.source, bot, owner, *item, now, prefs.generation),
         )
         if pending:
             return "Подтверждение уже передаётся на ПК."
@@ -444,8 +453,9 @@ class VpnBridge:
                 async with self.db.transaction() as conn:
                     await conn.execute(
                         "DELETE FROM vpn_offers "
-                        "WHERE source=? AND bot=? AND owner=? AND offer_id=? AND message IS NULL",
-                        (self.source, bot, owner, active.id),
+                        "WHERE source=? AND bot=? AND owner=? AND offer_id=? "
+                        "AND message IS NULL AND generation=?",
+                        (self.source, bot, owner, active.id, prefs.generation),
                     )
                 raise
             async with self.db.transaction() as conn:
@@ -563,16 +573,16 @@ class VpnBridge:
         async with self.db.transaction() as conn:
             if owner != await owner_id(conn):
                 return False
+            prefs = await preferences(conn)
             item = await one(
                 conn,
                 "SELECT key,text FROM vpn_notices "
                 "WHERE source=? AND owner=? AND (bot=? OR bot IS NULL) "
-                "AND attempted=0 ORDER BY rowid LIMIT 1",
-                (self.source, owner, bot),
+                "AND attempted=0 AND (? OR key LIKE 'status:%') ORDER BY rowid LIMIT 1",
+                (self.source, owner, bot, prefs.enabled),
             )
             if item is None:
                 return False
-            prefs = await preferences(conn)
             rendered = Copy(item[1])
             if prefs.enabled:
                 result = await self.copy.prepare(
@@ -589,9 +599,11 @@ class VpnBridge:
             await transport.send(owner, rendered.text, None)
         except TelegramRetryAfter:
             async with self.db.transaction() as conn:
-                await conn.execute(
-                    "UPDATE vpn_notices SET attempted=0 WHERE source=? AND key=?",
-                    (self.source, item[0]),
-                )
+                current = await preferences(conn)
+                if current.generation == prefs.generation:
+                    await conn.execute(
+                        "UPDATE vpn_notices SET attempted=0 WHERE source=? AND key=?",
+                        (self.source, item[0]),
+                    )
             raise
         return True
