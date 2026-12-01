@@ -639,17 +639,23 @@ class DialogueEngine:
             if self.memory:
                 context_start = time.monotonic()
                 question = "\n".join(m["text"] for m in current_messages) or message_text(message)
+                memory_query = question
+                if isinstance(reply_target_id, int) and not (
+                    post_source or material.get("restored_post")
+                ):
+                    reply_source = await accepted(
+                        conn, bot_id, chat_id, access_version, reply_target_id
+                    )
+                    reply_text = reply_source[1].get("text") if reply_source else None
+                    if isinstance(reply_text, str):
+                        memory_query += " " + reply_text[:4000]
                 memory_context, memory_epoch = await self.memory.context(
                     conn,
                     bot_id,
                     chat_id,
                     access_version,
                     [sender_id] + [str(item["sender_id"]) for item in context],
-                    query=(
-                        question
-                        if post_source or material.get("restored_post")
-                        else question + " " + str(reply.get("text", ""))[:4000]
-                    ),
+                    query=memory_query,
                     current_query=question,
                     recent=context,
                     event_id=source[0],

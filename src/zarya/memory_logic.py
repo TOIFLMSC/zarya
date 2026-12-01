@@ -162,19 +162,38 @@ async def invalidate(
         ),
         args,
     )
+    keep_pending = before_event is not None and not shared
     await conn.execute(
         "UPDATE jobs SET state='cancelled',payload=json_remove(payload,'$.service_text') "
         "WHERE event_id IN (SELECT id FROM events WHERE " + affected + ") "
         "AND state IN ('pending','running')"
         + (
-            # Open batches have no assembled context. Admission already replaced or
-            # removed the previous member revision in this same ingestion transaction.
-            " AND NOT (state='pending' AND EXISTS (SELECT 1 FROM text_batches b "
-            "WHERE b.job_id=jobs.id AND b.sealed=0))"
-            if before_event is not None and not shared
+            # Open batches and unprepared addressed group messages build context
+            # after admission has retired the old revision.
+            " AND NOT (state='pending' AND (EXISTS (SELECT 1 FROM text_batches b "
+            "WHERE b.job_id=jobs.id AND b.sealed=0) OR ("
+            "kind='telegram' AND attempts=0 AND event_id<>? "
+            "AND COALESCE(json_extract(payload,'$.scope'),'')='group' "
+            "AND COALESCE(json_extract(payload,'$.trigger'),'') IN ('name','mention','reply') "
+            "AND NOT COALESCE(json_extract(payload,'$.service_reply'),0) "
+            "AND json_extract(payload,'$.source_message_ids') IS NULL "
+            "AND json_extract(payload,'$.photo_batch_id') IS NULL "
+            "AND json_extract(payload,'$.post_question') IS NULL "
+            "AND json_extract(payload,'$.post_source') IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM text_batches b WHERE b.job_id=jobs.id) "
+            "AND NOT EXISTS (SELECT 1 FROM dialogue_runs r WHERE r.job_id=jobs.id) "
+            "AND NOT EXISTS (SELECT 1 FROM avatar_runs a WHERE a.job_id=jobs.id) "
+            "AND EXISTS (SELECT 1 FROM events e JOIN research_messages m "
+            "ON m.bot_id=e.bot_id AND m.chat_id=e.chat_id AND m.event_id=e.id "
+            "AND m.message_id=json_extract(jobs.payload,'$.message_id') "
+            "AND m.access_version=jobs.access_version WHERE e.id=jobs.event_id "
+            "AND e.disposition='accepted' AND COALESCE("
+            "json_type(e.payload,'$.edited_message.text'),"
+            "json_type(e.payload,'$.message.text'))='text'))))"
+            if keep_pending
             else ""
         ),
-        args,
+        args + (before_event,) if keep_pending else args,
     )
     await conn.execute(
         "UPDATE jobs SET payload=json_remove(payload,'$.service_text') "
