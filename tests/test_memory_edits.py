@@ -5,6 +5,7 @@ import json
 import pytest
 from test_dialogue import FakeModel, drain
 from test_memory import ready
+from test_memory_context import finish_summary
 from test_source_material import answer, deliver
 from test_telegram import event, store_at
 
@@ -101,6 +102,40 @@ async def test_group_edit_does_not_preserve_a_retired_request_revision(tmp_path)
         assert await s.db.one("SELECT state FROM jobs WHERE id=?", (job_id,)) == ("cancelled",)
         await drain(DialogueEngine(s, FakeModel()))
         assert not await s.db.one("SELECT 1 FROM dialogue_runs WHERE job_id=?", (job_id,))
+
+
+@pytest.mark.parametrize("retained", [True, False], ids=["edited-source", "unavailable-source"])
+async def test_reply_retrieval_uses_only_the_current_source(tmp_path, retained):
+    old, new = "Подробности про ипотеку", "Подробности про страховку"
+    old_summary, new_summary = "Обсуждали ипотеку", "Обсуждали страховку"
+    async with store_at(tmp_path) as s:
+        await ready(s)
+        model = FakeModel(ModelResult(text="Вот пояснение."))
+        memory = MemoryEngine(s, model, tmp_path)
+        dialogue = DialogueEngine(s, model)
+        dialogue.memory = memory
+        for number, summary in enumerate(
+            (old_summary, new_summary, "Купили чай", "Встреча завтра"), 4
+        ):
+            await s.ingest("999", "zarya_test", [event(number, -100, summary)])
+            work = await memory.claim("999", force=True)
+            await finish_summary(memory, work, summary)
+
+        target = event(8, -100, old)
+        if retained:
+            await s.ingest("999", "zarya_test", [target])
+        await s.ingest(
+            "999",
+            "zarya_test",
+            [event(9, -100, "Заря, поясни, пожалуйста", reply_to_message=target["message"])],
+        )
+        if retained:
+            await s.ingest("999", "zarya_test", [edit(10, 8, new)])
+        reply = await answer(dialogue, None, 9)
+        summaries = json.loads(reply["request"]["input"])["memory"]["summaries"]
+        texts = {summary["text"] for summary in summaries}
+        assert old_summary not in texts
+        assert (new_summary in texts) is retained
 
 
 async def quote(s, tmp_path):
