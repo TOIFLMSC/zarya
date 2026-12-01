@@ -1,5 +1,6 @@
 """Telegram forwards bind the author's question to the chosen post."""
 
+import asyncio
 import json
 import time
 from unittest.mock import AsyncMock
@@ -30,6 +31,156 @@ GROUP_ASK = "Давай комментарии, Заря"
 GROUP_NAMED_SUBJECT = "Дай комментарий, Заря, по поводу закрытия стадиона"
 GROUP_CAPTION = "Тарифы биржи на вывод BTC. Подробности"
 GROUP_URL = "https://example.org/tariffs"
+
+
+class ForwardRelationModel:
+    def __init__(self, relation, result=None, *, adapter=None):
+        self.adapter = adapter or FakeModel(result or ModelResult(text="Ответ."))
+        self.relation = relation
+        self.relations = []
+
+    def __getattr__(self, name):
+        return getattr(self.adapter, name)
+
+    async def generate(self, request):
+        if request.get("text", {}).get("format", {}).get("name") == "forward_relation":
+            self.relations.append(request)
+            return ModelResult(text=json.dumps({"relation": self.relation}))
+        return await self.adapter.generate(request)
+
+
+async def choose_forward_relation(dialogue):
+    work = await dialogue.claim("999")
+    assert work and work.get("route") == "forward_relation"
+    await dialogue.execute(work)
+
+
+@pytest.mark.parametrize(
+    ("text", "post_text", "relation"),
+    [
+        ("Можешь кратенько тезисы из поста", BODY, "together"),
+        ("Сколько стоит вывод BTC на этой бирже?", "Тарифы биржи на вывод BTC.", "together"),
+        ("Сколько стоит вывод BTC на этой бирже?", "Правила провоза багажа.", "separate"),
+    ],
+    ids=["summary", "related", "unrelated"],
+)
+async def test_pending_private_forward_lets_model_decide_relation(
+    tmp_path, text, post_text, relation
+):
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        model = ForwardRelationModel(relation)
+        engine = DialogueEngine(store, model)
+        await store.ingest("999", "zarya_test", [event(2, text=OLD)])
+        await drain(engine)
+        model.calls.clear()
+        date = int(time.time())
+        await store.ingest("999", "zarya_test", [event(3, text=text, date=date)])
+        await store.ingest(
+            "999", "zarya_test",
+            [event(4, text=post_text, date=date, forward_origin={"type": "channel"})],
+        )
+        await drain(engine)
+        assert len(model.relations) == 1
+        probe = model.relations[0]
+        assert not probe.get("tools")
+        body = json.loads(probe["input"])
+        assert body == {
+            "comment": {"message_id": 3, "text": text},
+            "forward": {"message_id": 4, "text": post_text},
+        }
+        requests = [json.loads(call["input"]) for call in model.calls]
+        if relation == "together":
+            (request,) = requests
+            assert request["current_message"]["text"] == text
+            assert request["selected_material"]["messages"][0]["message_id"] == 4
+        else:
+            first, second = requests
+            assert first["current_message"]["message_id"] == 3
+            assert "selected_material" not in first
+            assert second["selected_material"]["messages"][0]["message_id"] == 4
+        replies = await store.db.all(
+            "SELECT json_extract(payload,'$.reply_id') FROM outbox "
+            "WHERE json_extract(payload,'$.reply_id') IN (3,4) ORDER BY id"
+        )
+        assert replies == ([(3,)] if relation == "together" else [(3,), (4,)])
+
+
+async def test_interrupted_forward_relation_is_not_retried(tmp_path):
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        model = ForwardRelationModel("together")
+        engine = DialogueEngine(store, model)
+        await store.ingest(
+            "999", "zarya_test",
+            [event(2, text=ASK), event(3, text=BODY, forward_origin={"type": "channel"})],
+        )
+        work = await engine.claim("999")
+        assert work and work.get("route") == "forward_relation"
+        await store.recover("999")
+        await drain(engine)
+        assert not model.relations
+        assert await store.db.all(
+            "SELECT json_extract(payload,'$.reply_id') FROM outbox ORDER BY id"
+        ) == [(2,), (3,)]
+        assert await store.db.one(
+            "SELECT state FROM model_calls WHERE operation='forward_relation'"
+        ) == ("unknown",)
+
+
+@pytest.mark.parametrize("stage", ["selecting", "separate"])
+async def test_comment_edit_preserves_the_independent_forward(tmp_path, stage):
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        model = ForwardRelationModel("separate")
+        engine = DialogueEngine(store, model)
+        await store.ingest(
+            "999",
+            "zarya_test",
+            [event(2, text="Сколько будет 2 + 2?"),
+             event(3, text=BODY, forward_origin={"type": "channel"})],
+        )
+        if stage == "selecting":
+            entered, release = asyncio.Event(), asyncio.Event()
+            generate = model.generate
+
+            async def pause(request):
+                entered.set()
+                await release.wait()
+                return await generate(request)
+
+            model.generate = pause
+            selector = asyncio.create_task(choose_forward_relation(engine))
+            await asyncio.wait_for(entered.wait(), 2)
+        else:
+            await choose_forward_relation(engine)
+        edited = event(4, message_id=2, text="Сколько будет 2 + 3?")["message"]
+        await store.ingest("999", "zarya_test", [{"update_id": 4, "edited_message": edited}])
+        if stage == "selecting":
+            release.set()
+            await selector
+            model.generate = generate
+        await drain(engine)
+        assert len(model.relations) == 1
+        received = {
+            body["current_message"]["message_id"]: body
+            for call in model.calls
+            for body in (json.loads(call["input"]),)
+        }
+        assert set(received) == {2, 3}
+        assert received[2]["current_message"]["text"] == edited["text"]
+        assert "selected_material" not in received[2]
+        assert received[3]["selected_material"]["messages"][0]["text"] == BODY
+        assert await store.db.all(
+            "SELECT json_extract(payload,'$.reply_id') FROM outbox ORDER BY id"
+        ) == [(2,), (3,)]
+
+
+async def test_private_comment_is_ready_without_waiting_for_a_forward(tmp_path):
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        await store.ingest("999", "zarya_test", [event(2, text="Суммируй этот пост")])
+        assert await DialogueEngine(store, FakeModel()).claim("999") is not None
 
 
 def group_post(number, date, **extra):
@@ -273,7 +424,9 @@ async def test_private_question_and_forward_read_public_link_and_reply_once(
     )
     async with store_at(tmp_path) as store:
         await private_ready(store)
-        model = FakeModel(ModelResult(text="Расчёт зависит от условий сделки."))
+        model = ForwardRelationModel(
+            "together", ModelResult(text="Расчёт зависит от условий сделки.")
+        )
         fetch = Fetch()
         dialogue = DialogueEngine(store, model)
         dialogue.research = research = ResearchEngine(store, ResearchModel(), fetch)
@@ -281,7 +434,6 @@ async def test_private_question_and_forward_read_public_link_and_reply_once(
             await store.ingest("999", "zarya_test", [question, post])
         else:
             await store.ingest("999", "zarya_test", [question])
-            assert await dialogue.claim("999") is None
             assert await research.claim("999") is None
             await store.ingest("999", "zarya_test", [post])
         if delivery == "edited":
@@ -290,6 +442,7 @@ async def test_private_question_and_forward_read_public_link_and_reply_once(
             await store.ingest(
                 "999", "zarya_test", [{"update_id": 4, "edited_message": edited["message"]}]
             )
+        await choose_forward_relation(dialogue)
         assert await dialogue.claim("999") == {"skip": True}
         lookup = await research.claim("999")
         assert lookup["question"] == question_text and post_text in lookup["material"]
@@ -302,22 +455,19 @@ async def test_private_question_and_forward_read_public_link_and_reply_once(
         assert body["selected_material"]["messages"][0]["text"] == post_text
         (payload,) = await store.db.one("SELECT payload FROM outbox")
         assert json.loads(payload)["reply_id"] == 2
-        assert await store.db.all("SELECT message_id FROM dialogue_runs") == [
-            (2 if delivery == "edited" else 3,)
-        ]
+        assert await store.db.all("SELECT message_id FROM dialogue_runs") == [(3,)]
 
 
 @pytest.mark.parametrize("scenario", ["alone", "comment", "same_poll_comment", "reply"])
 async def test_rich_forward_supplies_the_exact_post_and_separate_question(tmp_path, scenario):
     async with store_at(tmp_path) as store:
         await private_ready(store)
-        model = FakeModel(ModelResult(text="Ответ по посту"))
+        model = ForwardRelationModel("together", ModelResult(text="Ответ по посту"))
         dialogue = DialogueEngine(store, model)
         search = ResearchModel()
         dialogue.research = research = ResearchEngine(store, search, Fetch())
         if scenario == "comment":
             await store.ingest("999", "zarya_test", [event(2, text=ASK)])
-            assert await dialogue.claim("999") is None
             await store.ingest("999", "zarya_test", [rich_post(3)])
         elif scenario == "same_poll_comment":
             await store.ingest("999", "zarya_test", [event(2, text="Как тебе?"), rich_post(3)])
@@ -357,7 +507,9 @@ async def test_rich_forward_supplies_the_exact_post_and_separate_question(tmp_pa
 async def test_unreadable_post_never_summarizes_an_old_post(tmp_path, scenario):
     async with store_at(tmp_path) as store:
         await private_ready(store)
-        model = FakeModel(ModelResult(text="Чужой ответ, который не должен уйти"))
+        model = ForwardRelationModel(
+            "together", ModelResult(text="Чужой ответ, который не должен уйти")
+        )
         dialogue = DialogueEngine(store, model)
         search = ResearchModel()
         dialogue.research = ResearchEngine(store, search, Fetch())
@@ -415,7 +567,9 @@ async def test_unreadable_post_never_summarizes_an_old_post(tmp_path, scenario):
 async def test_unrelated_question_and_forward_do_not_share_search_material(tmp_path):
     async with store_at(tmp_path) as store:
         await private_ready(store)
-        dialogue = DialogueEngine(store, FakeModel(ModelResult(text="Погода")))
+        dialogue = DialogueEngine(
+            store, ForwardRelationModel("separate", ModelResult(text="Погода"))
+        )
         dialogue.research = research = ResearchEngine(store, ResearchModel(), Fetch())
         question = "Как сейчас с погодой в Казани?"
         now = int(time.time())
@@ -426,6 +580,7 @@ async def test_unrelated_question_and_forward_do_not_share_search_material(tmp_p
             forward_origin={"type": "channel"},
         )
         await store.ingest("999", "zarya_test", [event(2, text=question, date=now), post])
+        await choose_forward_relation(dialogue)
         assert await dialogue.claim("999") == {"skip": True}
         work = await research.claim("999")
         assert work["question"] == question
@@ -458,11 +613,11 @@ async def test_standalone_forward_does_not_cancel_an_unrelated_answer(tmp_path, 
 async def test_comment_can_request_web_search_about_the_selected_post(tmp_path, question):
     async with store_at(tmp_path) as store:
         await private_ready(store)
-        dialogue = DialogueEngine(store, FakeModel(ModelResult(text="Ответ")))
+        dialogue = DialogueEngine(store, ForwardRelationModel("together"))
         dialogue.research = research = ResearchEngine(store, ResearchModel(), Fetch())
         await store.ingest("999", "zarya_test", [event(2, text=question)])
-        assert await dialogue.claim("999") is None
         await store.ingest("999", "zarya_test", [rich_post(3)])
+        await choose_forward_relation(dialogue)
         assert await dialogue.claim("999") == {"skip": True}
         work = await research.claim("999")
         assert work["question"] == question
@@ -500,15 +655,17 @@ async def test_news_comment_edit_keeps_post_and_link_through_replies(tmp_path, e
     async with store_at(tmp_path) as store:
         await private_ready(store)
         search = ResearchModel()
-        dialogue = DialogueEngine(store, FakeModel(ModelResult(text="Ответ по источнику")))
+        dialogue = DialogueEngine(
+            store, ForwardRelationModel("together", ModelResult(text="Ответ по источнику"))
+        )
         dialogue.research = research = ResearchEngine(store, search, Fetch())
         await store.ingest("999", "zarya_test", [event(2, text=question)])
-        assert await dialogue.claim("999") is None
         if edit_at == "before_forward":
             await store.ingest("999", "zarya_test", [edit, forward])
         else:
             await store.ingest("999", "zarya_test", [forward])
             if edit_at == "queued_search":
+                await choose_forward_relation(dialogue)
                 assert await dialogue.claim("999") == {"skip": True}
             if edit_at == "after_delivery":
                 work = await answer(dialogue, research, 2)
@@ -604,7 +761,9 @@ async def test_followup_edit_recovers_post_without_using_erased_reply_text(tmp_p
     async with store_at(tmp_path) as store:
         await private_ready(store)
         search = ResearchModel()
-        dialogue = DialogueEngine(store, FakeModel(ModelResult(text="Ответ по посту")))
+        dialogue = DialogueEngine(
+            store, ForwardRelationModel("together", ModelResult(text="Ответ по посту"))
+        )
         dialogue.research = research = ResearchEngine(store, search, Fetch())
         post = rich_post(3)
         post["message"]["rich_message"]["blocks"].append({"type": "paragraph", "text": article})
@@ -643,7 +802,9 @@ async def test_recovering_edited_question_does_not_read_revised_album_sibling(tm
     async with store_at(tmp_path) as store:
         await private_ready(store)
         search = ResearchModel()
-        dialogue = DialogueEngine(store, FakeModel(ModelResult(text="Ответ по альбому")))
+        dialogue = DialogueEngine(
+            store, ForwardRelationModel("together", ModelResult(text="Ответ по альбому"))
+        )
         dialogue.research = research = ResearchEngine(store, search, Fetch())
         await store.ingest(
             "999",
@@ -686,7 +847,7 @@ async def test_visible_rich_post_link_reaches_the_fetcher_without_hidden_targets
     hidden = "https://example.org/hidden-target"
     async with store_at(tmp_path) as store:
         await private_ready(store)
-        dialogue = DialogueEngine(store, FakeModel(ModelResult(text="Ответ по посту")))
+        dialogue = DialogueEngine(store, ForwardRelationModel("together"))
         model, fetch = ResearchModel(), Fetch()
         dialogue.research = research = ResearchEngine(store, model, fetch)
         post = rich_post(3)
@@ -699,6 +860,7 @@ async def test_visible_rich_post_link_reaches_the_fetcher_without_hidden_targets
         await store.ingest(
             "999", "zarya_test", [event(2, text="Проверь этот пост по новостям"), post]
         )
+        await choose_forward_relation(dialogue)
         assert await dialogue.claim("999") == {"skip": True}
         await research.execute(await research.claim("999"))
         assert fetch.calls == [public]
@@ -721,7 +883,8 @@ async def test_private_topics_do_not_share_waiting_forward_comment(tmp_path):
             "ORDER BY id"
         )
         first_payload, second_payload = [json.loads(payload) for (payload,) in payloads]
-        assert first_payload["thread_id"] == 71 and first_payload["post_wait_until"]
+        assert first_payload["thread_id"] == 71
+        assert not first_payload.get("forward_relation_id")
         assert second_payload["thread_id"] == 72 and not second_payload.get("post_question")
 
 

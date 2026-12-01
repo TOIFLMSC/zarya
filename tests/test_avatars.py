@@ -126,6 +126,23 @@ async def test_own_current_followups_cache_and_cost(tmp_path):
         )
 
 
+async def test_pending_avatar_analysis_does_not_join_later_forward(tmp_path):
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        dialogue, _, _ = engines(store)
+        await store.ingest("999", "zarya_test", [event(2, text="Как тебе моя ава?")])
+        assert await dialogue.claim("999") == {"skip": True}
+        assert await store.db.one("SELECT COUNT(*) FROM avatar_runs") == (1,)
+        await store.ingest(
+            "999",
+            "zarya_test",
+            [event(3, text="Отдельный пересланный пост", forward_origin={"type": "channel"})],
+        )
+        assert await store.db.one(
+            "SELECT COUNT(*) FROM jobs WHERE kind='forward_relation'"
+        ) == (0,)
+
+
 async def test_reply_selects_person_not_latest_photo_and_typing(tmp_path):
     async with store_at(tmp_path) as store:
         await ready(store, -100)

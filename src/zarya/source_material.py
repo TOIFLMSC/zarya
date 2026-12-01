@@ -286,6 +286,20 @@ async def valid(
     return True
 
 
+async def album_message_ids(
+    conn: aiosqlite.Connection, bot: str, chat: str, grant: int, album: str
+) -> list[int]:
+    async with conn.execute(
+        "SELECT m.message_id FROM research_messages m JOIN events e ON e.id=m.event_id "
+        "WHERE m.bot_id=? AND m.chat_id=? AND m.access_version=? AND COALESCE("
+        "json_extract(e.payload,'$.edited_message.media_group_id'),"
+        "json_extract(e.payload,'$.message.media_group_id'))=? "
+        "ORDER BY m.message_id LIMIT 10",
+        (bot, chat, grant, album),
+    ) as cursor:
+        return [message_id for (message_id,) in await cursor.fetchall()]
+
+
 async def revised_post_question(
     conn: aiosqlite.Connection,
     bot: str,
@@ -346,6 +360,7 @@ async def resolve(
     *,
     post_source: dict[str, int] | None = None,
     post_members: list[dict[str, int]] | None = None,
+    expected_album_sources: list[dict[str, int]] | None = None,
 ) -> dict[str, Any]:
     """Walk only actual sent outbox messages and accepted current user revisions."""
     result: dict[str, Any] = {
@@ -354,6 +369,9 @@ async def resolve(
         "unavailable": False,
         "via_assistant": False,
     }
+    if expected_album_sources and not await valid(conn, bot, chat, grant, expected_album_sources):
+        result["unavailable"] = True
+        return result
     own_material = bool(
         forwarded(message)
         or message.get("rich_message")
@@ -428,17 +446,7 @@ async def resolve(
                     # The original album revisions are unknown in older jobs.
                     break
                 elif album:
-                    async with conn.execute(
-                        "SELECT m.message_id FROM research_messages m "
-                        "JOIN events e ON e.id=m.event_id "
-                        "WHERE m.bot_id=? AND m.chat_id=? AND m.access_version=? AND COALESCE("
-                        "json_extract(e.payload,'$.edited_message.media_group_id'),"
-                        "json_extract(e.payload,'$.message.media_group_id'))=? "
-                        "ORDER BY m.message_id LIMIT 10",
-                        (bot, chat, grant, str(album)),
-                    ) as cursor:
-                        siblings = await cursor.fetchall()
-                    for (sibling,) in siblings:
+                    for sibling in await album_message_ids(conn, bot, chat, grant, str(album)):
                         if sibling == target_id:
                             continue
                         other = await accepted(conn, bot, chat, grant, sibling)

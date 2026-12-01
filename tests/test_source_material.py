@@ -25,7 +25,7 @@ async def answer(dialogue, research, number):
         work = await dialogue.claim("999")
         if work and not work.get("skip"):
             await dialogue.execute(work)
-            if work["reply_id"] == number:
+            if work.get("reply_id") == number:
                 return work
         pending = await research.claim("999") if research else None
         if pending and not pending.get("skip"):

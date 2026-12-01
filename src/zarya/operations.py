@@ -32,6 +32,8 @@ WITH calls AS (
  ELSE COALESCE(p.scope,m.scope,r.scope,v.scope,a.scope,
  CASE WHEN s.id IS NOT NULL THEN CASE WHEN s.chat_id LIKE '-%' THEN 'group' ELSE 'private' END END,
  CASE WHEN t.id IS NOT NULL THEN CASE WHEN t.chat_id LIKE '-%' THEN 'group' ELSE 'private' END END,
+ CASE WHEN c.operation='forward_relation' AND j.kind='forward_relation'
+      THEN json_extract(j.payload,'$.scope') END,
  'unknown') END scope,
  COALESCE(c.cost_usd,0)+COALESCE(c.search_cost_usd,0) known_cost_usd,
  CASE WHEN c.cost_usd IS NULL OR (c.research_run_id IS NOT NULL AND c.search_cost_usd IS NULL)
