@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from test_dialogue import FakeModel
+from test_dialogue import FakeModel, drain
 from test_memory import ready
 from test_source_material import answer, deliver
 from test_telegram import event, store_at
@@ -21,6 +21,86 @@ def edit(update, message, text):
     value["edited_message"] = value.pop("message")
     value["edited_message"]["message_id"] = message
     return value
+
+
+@pytest.mark.parametrize(
+    ("claimed", "edit_target"),
+    [(False, False), (False, True), (True, True)],
+    ids=["unrelated-edit", "source-edit", "prepared-response"],
+)
+async def test_edit_by_another_group_member_preserves_unstarted_addressed_reply(
+    tmp_path, claimed, edit_target
+):
+    old, new = "Устаревшая сумма 1000", "Исправленная сумма 2000"
+    question = "Заря, объясни условия из этого сообщения."
+    async with store_at(tmp_path) as s:
+        await ready(s)
+        model = FakeModel(ModelResult(text="Вот пояснение."))
+        dialogue = DialogueEngine(s, model)
+        dialogue.memory = MemoryEngine(s, model, tmp_path)
+        other = {"id": 43, "first_name": "Другой участник", "is_bot": False}
+        target = event(4, -100, old if edit_target else "Условия вынесены в примечание.")
+        background = event(5, -100, "Фоновое сообщение." if edit_target else old)
+        for update in (target, background):
+            update["message"]["from"] = other
+        await s.ingest("999", "zarya_test", [target, background])
+        await drain(dialogue)
+        request = event(6, -100, question, reply_to_message=target["message"])
+        await s.ingest("999", "zarya_test", [request])
+        (job_id,) = await s.db.one(
+            "SELECT j.id FROM jobs j JOIN events e ON e.id=j.event_id WHERE e.update_id=6"
+        )
+        if claimed:
+            work = await dialogue.claim("999")
+            assert work and not work.get("skip") and work["job_id"] == job_id
+            assert old in work["request"]["input"]
+        revision = edit(7, 4 if edit_target else 5, new)
+        revision["edited_message"]["from"] = other
+        await s.ingest("999", "zarya_test", [revision])
+
+        if claimed:
+            assert await s.db.one("SELECT state FROM jobs WHERE id=?", (job_id,)) == ("cancelled",)
+            await dialogue.execute(work)
+            assert not model.calls
+            assert not await s.db.one("SELECT 1 FROM outbox WHERE job_id=?", (job_id,))
+            return
+
+        assert await s.db.one("SELECT state,attempts FROM jobs WHERE id=?", (job_id,)) == (
+            "pending",
+            0,
+        )
+        reply = await answer(dialogue, None, 6)
+        assert reply["job_id"] == job_id
+        assert question in reply["request"]["input"]
+        expected_source = new if edit_target else target["message"]["text"]
+        assert expected_source in reply["request"]["input"]
+        assert old not in reply["request"]["input"]
+        assert len(model.calls) == 1
+        assert await s.db.all(
+            "SELECT json_extract(payload,'$.reply_id') FROM outbox WHERE job_id=?", (job_id,)
+        ) == [(6,)]
+
+
+async def test_group_edit_does_not_preserve_a_retired_request_revision(tmp_path):
+    async with store_at(tmp_path) as s:
+        await ready(s)
+        other = {"id": 43, "first_name": "Другой участник", "is_bot": False}
+        background = event(4, -100, "Контекст группы.")
+        background["message"]["from"] = other
+        await s.ingest(
+            "999", "zarya_test", [background, event(5, -100, "/план Заря, проверь 1000")]
+        )
+        await s.ingest("999", "zarya_test", [edit(6, 5, "/план Заря, проверь 2000")])
+        job_id, state = await s.db.one(
+            "SELECT j.id,j.state FROM jobs j JOIN events e ON e.id=j.event_id WHERE e.update_id=5"
+        )
+        assert state == "pending"
+        revision = edit(7, 4, "Уточнённый контекст группы.")
+        revision["edited_message"]["from"] = other
+        await s.ingest("999", "zarya_test", [revision])
+        assert await s.db.one("SELECT state FROM jobs WHERE id=?", (job_id,)) == ("cancelled",)
+        await drain(DialogueEngine(s, FakeModel()))
+        assert not await s.db.one("SELECT 1 FROM dialogue_runs WHERE job_id=?", (job_id,))
 
 
 async def quote(s, tmp_path):
