@@ -113,6 +113,7 @@ async def test_forward_quota_notice_is_cancelled_by_source_edit(tmp_path, edited
     [
         "А че это за сайт {url}? Что на нем происходит?",
         "Открой {url} и объясни, что на ней показано",
+        "Что проверяли в эксперименте на этой странице {url}?",
     ],
 )
 async def test_public_page_explanation_considers_extracted_text_before_search(
@@ -150,7 +151,7 @@ async def test_opening_the_given_page_does_not_complete_an_explicit_factcheck(tm
         )
         dialogue = DialogueEngine(s, FakeModel(ModelResult(text="Это данные самой страницы.")))
         dialogue.research = research = ResearchEngine(s, search_model, Fetch())
-        question = f"Проверь по независимым источникам, верно ли утверждение на странице {PAGE}"
+        question = f"Проверь результат эксперимента по независимым источникам. Вот страница {PAGE}"
         await s.ingest("999", "zarya_test", [event(2, text=question)])
         reply = await answer(dialogue, research, 2)
         (search,) = search_model.calls

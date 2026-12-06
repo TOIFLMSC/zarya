@@ -124,12 +124,9 @@ POST_DISCUSSION = re.compile(
     r"почему\s+автор|как\s+это\s+понять)\b",
     re.I,
 )
-EXTERNAL_REQUEST = (
-    r"проверь\w*|поищи\w*|загугл\w*|найди\w*|сверь\w*|СМИ|"
-    r"в\s+интернет\w*|официальн\w+\s+источник\w*"
-)
+EXTERNAL_ACTION = r"проверь\w*|поищи\w*|загугл\w*|найди\w*|сверь\w*"
 POST_EXTERNAL = re.compile(
-    rf"\b(?:{EXTERNAL_REQUEST}|"
+    rf"\b(?:{EXTERNAL_ACTION}|СМИ|в\s+интернет\w*|официальн\w+\s+источник\w*|"
     r"и\s+(?:расскажи|разберись|объясни|сравни)\b)\b",
     re.I,
 )
@@ -374,7 +371,7 @@ def research_profile(speaker_question: str) -> str:
 
 def requests_external_verification(question: str) -> bool:
     text = re.sub(r"https?://[^\s<>]+", " ", question)
-    return bool(re.search(rf"\b(?:{EXTERNAL_REQUEST})\b", text, re.I) or VERIFY_TEXT.search(text))
+    return bool(re.search(rf"\b(?:{EXTERNAL_ACTION})\b", text, re.I))
 
 
 def market_followup(text: str) -> bool:
