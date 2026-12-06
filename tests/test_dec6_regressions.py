@@ -114,6 +114,7 @@ async def test_forward_quota_notice_is_cancelled_by_source_edit(tmp_path, edited
         "А че это за сайт {url}? Что на нем происходит?",
         "Открой {url} и объясни, что на ней показано",
         "Что проверяли в эксперименте на этой странице {url}?",
+        "Проверь, какие метрики приведены на странице {url}",
     ],
 )
 async def test_public_page_explanation_considers_extracted_text_before_search(
@@ -143,17 +144,27 @@ async def test_public_page_explanation_considers_extracted_text_before_search(
 async def test_opening_the_given_page_does_not_complete_an_explicit_factcheck(tmp_path):
     async with store_at(tmp_path) as s:
         await private_ready(s)
-        search_model = FakeModel(
-            ModelResult(
-                text='{"summary":"Сайт открыт","claims":[]}',
-                search_actions=[{"status": "completed", "type": "open_page", "url": PAGE}],
-            )
-        )
+
+        class OpenOnlyModel(ResearchModel):
+            intent = "search"
+
+            async def generate(self, request):
+                if not request.get("tools"):
+                    return await super().generate(request)
+                self.calls.append(request)
+                return ModelResult(
+                    text='{"summary":"Сайт открыт","claims":[]}',
+                    search_actions=[{"status": "completed", "type": "open_page", "url": PAGE}],
+                )
+
+        search_model = OpenOnlyModel()
         dialogue = DialogueEngine(s, FakeModel(ModelResult(text="Это данные самой страницы.")))
         dialogue.research = research = ResearchEngine(s, search_model, Fetch())
         question = f"Проверь результат эксперимента по независимым источникам. Вот страница {PAGE}"
         await s.ingest("999", "zarya_test", [event(2, text=question)])
         reply = await answer(dialogue, research, 2)
+        (intent,) = search_model.intent_calls
+        assert json.loads(intent["input"])["question"] == question
         (search,) = search_model.calls
         assert search["tools"] and search["tool_choice"] == "required"
         assert reply["snapshot"]["research"]["error"] == "invalid_evidence_no_completed_search"

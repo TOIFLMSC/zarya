@@ -24,7 +24,6 @@ from zarya.research_fetch import (
 )
 from zarya.research_intent import (
     blocks_external,
-    requests_external_verification,
     research_profile,
     speaker_text,
 )
@@ -226,7 +225,6 @@ class ResearchEngine:
             and not (forwarded or text_only or quote or news or market_question)
             and profile == "answer"
             and wants_search(speaker_question)
-            and not requests_external_verification(speaker_question)
         ):
             decide = True
         if decide and speaker_question != question:

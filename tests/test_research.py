@@ -245,9 +245,12 @@ async def test_search_adapter_only_receives_checked_links(tmp_path):
         work["material"] = "Синтетическая цитата " + extra
         await research.execute(work)
         assert fetch.calls == links
+        (intent,) = model.intent_calls
+        assert not intent.get("tools")
+        assert json.loads(intent["input"])["selected_material"] == work["material"]
         body = json.loads(model.calls[0]["input"])
         assert all(link in body["question"] for link in links)
-        assert body["provided_material"].startswith("Синтетическая цитата ")
+        assert body["provided_material"] == ""
         assert "not-for-adapter" not in json.dumps(body)
 
 
