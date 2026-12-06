@@ -7,8 +7,9 @@ from test_dialogue import FakeModel
 from test_source_material import answer, deliver
 from test_telegram import approve, event, store_at
 
+from zarya import context_budget
 from zarya.dialogue import DialogueEngine
-from zarya.openai_adapter import ModelResult
+from zarya.openai_adapter import ModelResult, TokenCountResult
 from zarya.research import ResearchEngine
 
 
@@ -85,7 +86,10 @@ async def answer_group(store, dialogue, research, number):
     return await answer(dialogue, research, number)
 
 
-async def test_group_summary_reads_chat_before_question_and_inherits_scope(tmp_path):
+@pytest.mark.parametrize(("limit", "overflow"), [(500, False), (None, False), (500, True)])
+async def test_group_summary_reads_chat_before_question_and_inherits_scope(
+    tmp_path, monkeypatch, limit, overflow
+):
     now = int(time.time())
     midnight = int(
         datetime.fromtimestamp(now, datetime.strptime("+03:00", "%z").tzinfo)
@@ -95,6 +99,17 @@ async def test_group_summary_reads_chat_before_question_and_inherits_scope(tmp_p
     async with store_at(tmp_path) as store:
         await ready(store)
         model = HistoryModel()
+        model.plan["limit"] = limit
+        checked_ids = []
+        if overflow:
+            monkeypatch.setitem(context_budget.PROFILES, "gpt-6-luna", (22_000, 128_000))
+
+            async def count_input(self, request):
+                messages = json.loads(request["input"])["messages"]
+                checked_ids.extend(m["message_id"] for m in messages)
+                return TokenCountResult("completed", 30_000)
+
+            monkeypatch.setattr(HistoryModel, "count_input", count_input, raising=False)
         dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
         dialogue.research = research = ResearchEngine(store, model)
         await store.ingest(
@@ -104,40 +119,56 @@ async def test_group_summary_reads_chat_before_question_and_inherits_scope(tmp_p
                 chat_message(2, "Вчерашний разговор.", midnight - 1, sender=51),
                 *[
                     chat_message(i, f"Дневная реплика {i}.", midnight, sender=51, name="Анна")
-                    for i in range(3, 356)
+                    for i in range(3, 506)
                 ],
-                chat_message(356, "Заря, что обсуждали сегодня? Последние 350.", now),
+                chat_message(
+                    506,
+                    "Заря, что обсуждали сегодня? Последние 500."
+                    if limit else "Заря, что обсуждали сегодня?",
+                    now,
+                ),
             ],
         )
-        first = await answer_group(store, dialogue, research, 356)
+        first = await answer_group(store, dialogue, research, 506)
         data = json.loads(first["request"]["input"])
-        assert [m["message_id"] for m in data["messages"]] == list(range(6, 356))
+        assert [m["message_id"] for m in data["messages"]] == list(range(6 if limit else 3, 506))
         assert all(m["speaker"] == data["messages"][0]["speaker"] for m in data["messages"])
         assert await store.db.one("SELECT count(*) FROM research_runs") == (0,)
         delivered = await store.db.all(
             "SELECT payload FROM outbox WHERE job_id=? ORDER BY part_index", (first["job_id"],)
         )
+        if overflow:
+            assert checked_ids == list(range(6, 506))
+            assert len(model.calls) == 1  # Only the intent model call, no summary or audit.
+            assert await store.db.one(
+                "SELECT state,error_code FROM dialogue_runs WHERE id=?", (first["run_id"],)
+            ) == ("rejected", "context_overflow")
+            assert len(delivered) == 1
+            assert "Контекст не помещается" in json.loads(delivered[0][0])["text"]
+            return
         assert any("Анна" in json.loads(payload)["text"] for (payload,) in delivered)
-        await deliver(store, first, 357)
+        coverage = "500 из 500" if limit else "обработано сообщений — 503"
+        assert any(coverage in json.loads(payload)["text"] for (payload,) in delivered)
+        await deliver(store, first, 507)
         model.plan.update(follow_up=True, period=None, limit=150, focus="покер")
         await store.ingest(
             "999",
             "zarya_test",
             [
-                chat_message(358, "Новая реплика вне исходной сводки.", now, sender=51),
+                chat_message(508, "Новая реплика вне исходной сводки.", now, sender=51),
                 chat_message(
-                    359,
+                    509,
                     "А чисто про покер? Последние 150.",
                     now,
-                    reply_to_message={"message_id": 357, "from": {"id": 999, "is_bot": True}},
+                    reply_to_message={"message_id": 507, "from": {"id": 999, "is_bot": True}},
                 ),
             ],
         )
-        follow = await answer_group(store, dialogue, research, 359)
+        follow = await answer_group(store, dialogue, research, 509)
         data = json.loads(follow["request"]["input"])
         assert data["focus"] == "покер"
         assert data["previous_text"]
-        assert [m["message_id"] for m in data["messages"]] == list(range(206, 356))
+        assert [m["message_id"] for m in data["messages"]] == list(range(356, 506))
         assert await store.db.one("SELECT count(*) FROM research_runs") == (0,)
 
 
