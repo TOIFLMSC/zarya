@@ -172,6 +172,38 @@ async def test_group_summary_reads_chat_before_question_and_inherits_scope(
         assert await store.db.one("SELECT count(*) FROM research_runs") == (0,)
 
 
+async def test_uncounted_followup_to_a_capped_legacy_digest_keeps_its_window(tmp_path):
+    now = int(time.time())
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = HistoryModel()
+        model.plan.update(period="recent", limit=350)
+        dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
+        await store.ingest(
+            "999", "zarya_test",
+            [chat_message(i, "Реплика обсуждения.", now, sender=51) for i in range(2, 355)]
+            + [chat_message(355, "Заря, сводка по последним 500 сообщениям.", now)],
+        )
+        first = await answer_group(store, dialogue, None, 355)
+        async with store.db.transaction() as conn:
+            # PR 49 recorded 500 as requested and 350 as the actual source count.
+            await conn.execute(
+                "UPDATE dialogue_runs SET snapshot=json_set(snapshot,"
+                "'$.group_history.plan.limit',500,'$.group_history.more',json('true')) WHERE id=?",
+                (first["run_id"],),
+            )
+        await deliver(store, first, 356)
+        model.plan.update(follow_up=True, period=None, limit=None, focus="детали")
+        reply = {"message_id": 356, "from": {"id": 999, "is_bot": True}}
+        await store.ingest(
+            "999", "zarya_test",
+            [chat_message(357, "А что там в деталях?", now, reply_to_message=reply)],
+        )
+        second = await answer_group(store, dialogue, None, 357)
+        messages = json.loads(second["request"]["input"])["messages"]
+        assert [m["message_id"] for m in messages] == list(range(5, 355))
+
+
 @pytest.mark.parametrize("wrong_speaker", [True, False])
 async def test_group_summary_rejects_false_author_or_quote(tmp_path, wrong_speaker):
     now = int(time.time())

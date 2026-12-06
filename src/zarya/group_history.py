@@ -131,7 +131,9 @@ async def previous(
         return None
     saved = await row(
         conn,
-        "SELECT json_extract(r.snapshot,'$.group_history.plan'),r.id,o.id,o.payload,r.job_id "
+        "SELECT json_extract(r.snapshot,'$.group_history.plan'),r.id,o.id,o.payload,r.job_id,"
+        "CASE WHEN json_type(r.snapshot,'$.group_history.more') IS NOT NULL THEN "
+        "(SELECT COUNT(*) FROM json_each(r.snapshot,'$.group_history.speaker_by_message')) END "
         "FROM dialogue_runs r "
         "JOIN outbox o ON o.job_id=r.job_id AND o.state='sent' AND o.access_version=? "
         "WHERE r.bot_id=? AND r.chat_id=? AND r.thread_id IS ? AND r.mode='live' "
@@ -162,6 +164,10 @@ async def previous(
     if not await previous_current(conn, bot, chat, grant, proof):
         return None
     plan = json.loads(saved[0])
+    # Older snapshots kept the requested count even when fewer sources were read.
+    actual_legacy_count = saved[5]
+    if actual_legacy_count is not None:
+        plan["limit"] = actual_legacy_count
     if target:
         plan["previous_text"] = json.loads(saved[3]).get("text", "")[:2500]
     else:
