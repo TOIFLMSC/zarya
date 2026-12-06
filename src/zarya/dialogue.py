@@ -1563,10 +1563,13 @@ class DialogueEngine:
             post_start = time.monotonic()
             if work["snapshot"].get("group_history") and result.state == "completed":
                 try:
-                    result.text = group_history.render(
-                        result.text, work["snapshot"]["group_history"],
-                        json.loads(request["input"])["messages"],
-                    )
+                    info = work["snapshot"]["group_history"]
+                    entries = json.loads(request["input"])["messages"]
+                    digest, by_id = group_history.grounded_digest(result.text, info, entries)
+                    verified: set[int] = set()
+                    if not info["plan"]["attribution"] and digest.points:
+                        verified = await self.audit_group_history(work, digest, info, by_id)
+                    result.text = group_history.render(digest, info, by_id, verified)
                 except ValueError:
                     result.text = ""
                     result.state, result.error = "invalid", "invalid_group_history_answer"
@@ -1662,6 +1665,46 @@ class DialogueEngine:
             await group_history.finish_intent(conn, work, result, int(timings.elapsed(started)))
         if interrupted:
             raise asyncio.CancelledError
+
+    async def audit_group_history(
+        self,
+        work: dict[str, Any],
+        digest: group_history.Digest,
+        info: dict[str, Any],
+        by_id: dict[int, dict[str, Any]],
+    ) -> set[int]:
+        from zarya.memory_context import valid_snapshot
+
+        assert self.adapter is not None
+        snapshot = work["snapshot"]
+        model = work["request"]["model"]
+        async with self.store.gate, self.db.transaction() as conn:
+            if not await valid_snapshot(conn, work["bot_id"], snapshot) or not await source_valid(
+                conn, work["bot_id"], work["chat_id"], snapshot["source_access_version"],
+                snapshot["source_manifest"],
+            ):
+                return set()
+            identifier = await group_history.start_audit(
+                conn, work.get("job_id"), work.get("source_job_id"),
+                model, snapshot["settings_version"],
+            )
+        started = time.monotonic()
+        approved: set[int] = set()
+        interrupted = False
+        try:
+            request = group_history.audit_request(model, digest, info, by_id)
+            result = await group_history.decide(self.adapter, request, group_history.AUDIT)
+            approved = group_history.approved(result, len(digest.points))
+        except asyncio.CancelledError:
+            interrupted = True
+            result = ModelResult(state="unknown", error="interrupted")
+        async with self.store.gate, self.db.transaction() as conn:
+            await group_history.finish_audit(
+                conn, identifier, model, result, int(timings.elapsed(started))
+            )
+        if interrupted:
+            raise asyncio.CancelledError
+        return approved
 
     async def details(self, run_id: int) -> dict[str, Any] | None:
         value = await self.db.one(
@@ -2042,6 +2085,7 @@ class DialogueEngine:
                         "mode": mode,
                         "bot_id": original["bot_id"],
                         "chat_id": original["chat_id"],
+                        "source_job_id": original["job_id"],
                         "request": saved["request"],
                         "snapshot": saved,
                     }

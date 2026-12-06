@@ -26,12 +26,15 @@ class HistoryModel(FakeModel):
         self.forge_author = False
         self.quote = None
         self.prose = "Обсуждали лимиты."
+        self.approved = [0]
 
     async def generate(self, request):
         self.calls.append(request)
         name = request.get("text", {}).get("format", {}).get("name")
         if name == "group_history_intent":
             return ModelResult(text=json.dumps(self.plan))
+        if name == "group_history_audit":
+            return ModelResult(text=json.dumps({"approved": self.approved}))
         if name == "group_history_answer":
             item = json.loads(request["input"])["messages"][0]
             return ModelResult(
@@ -216,20 +219,28 @@ async def test_same_question_can_use_history_or_ordinary_dialogue(tmp_path, inte
         )
         result = await answer_group(store, dialogue, None, 3)
         assert bool(result["snapshot"].get("group_history")) is intent
-        assert len(model.calls) == 2
+        assert len(model.calls) == (3 if intent else 2)
         assert not model.calls[0].get("tools")
 
 
 @pytest.mark.parametrize("attribution", [True, False])
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "По словам Ивана, переезд перенесли на вторник.",
+        "Инициатива Ивана — перенести встречу на вторник.",
+    ],
+)
 async def test_names_and_quotes_in_free_text_cannot_replace_original_attribution(
-    tmp_path, attribution
+    tmp_path, attribution, prose
 ):
     now = int(time.time())
     async with store_at(tmp_path) as store:
         await ready(store)
         model = HistoryModel()
         model.plan.update(period="recent", limit=2, attribution=attribution, focus="Анна")
-        model.prose = "По словам Ивана, переезд перенесли на вторник."
+        model.prose = prose
+        model.approved = []
         model.quote = "Начнём в пятницу." if attribution else None
         dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
         await store.ingest(
@@ -250,6 +261,19 @@ async def test_names_and_quotes_in_free_text_cannot_replace_original_attribution
         )
         assert "Иван" not in text and "вторник" not in text
         assert state == "completed" and "Анна — «Начнём в пятницу.»" in text
+        checks = [
+            c
+            for c in model.calls
+            if c.get("text", {}).get("format", {}).get("name") == "group_history_audit"
+        ]
+        if attribution:
+            assert checks == []
+        else:
+            (audit,) = checks
+            assert not audit.get("tools")
+            (point,) = json.loads(audit["input"])["points"]
+            assert point["text"] == prose
+            assert {source["speaker_name"] for source in point["sources"]} == {"Анна"}
 
 
 async def test_edit_of_previous_digest_source_stops_claimed_intent_before_model(tmp_path):
@@ -289,7 +313,7 @@ async def test_edit_of_previous_digest_source_stops_claimed_intent_before_model(
         revised = dict(first["message"], text="Источник изменился.", edit_date=now)
         await store.ingest("999", "zarya_test", [{"update_id": 6, "edited_message": revised}])
         await dialogue.execute(work)
-        assert len(model.calls) == 2
+        assert len(model.calls) == 3
 
 
 async def test_group_intent_excludes_an_embedded_quote_in_a_batch(tmp_path):
