@@ -19,6 +19,7 @@ class Config:
     obsidian_file: Path | None = None
     vpn_source: str = ""
     vpn_token: str = field(default="", repr=False)
+    group_history_offset: str = "+03:00"
 
     @property
     def origins(self) -> set[str]:
@@ -55,4 +56,5 @@ class Config:
             vpn_token=vpn_file.read_text(encoding="utf-8-sig").strip()
             if vpn_source and vpn_file.is_file()
             else "",
+            group_history_offset=os.environ.get("ZARYA_HISTORY_UTC_OFFSET", "+03:00"),
         )

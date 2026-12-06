@@ -13,7 +13,8 @@ WITH calls AS (
  SELECT c.id,c.model,c.state,c.created_at,c.latency_ms,c.cost_usd,c.search_cost_usd,
  c.error_code,c.settings_version,
  CASE WHEN c.context_count_run_id IS NOT NULL THEN 'context_count'
- WHEN c.operation IN ('vpn_copy','vpn_preview') THEN c.operation
+ WHEN c.operation IN ('vpn_copy','vpn_preview','group_history_intent','group_history_audit')
+ THEN c.operation
  WHEN c.operation='preflight' THEN 'context_preflight'
  WHEN c.avatar_run_id IS NOT NULL THEN 'avatar'
  WHEN c.research_run_id IS NOT NULL THEN 'research'
@@ -34,6 +35,7 @@ WITH calls AS (
  CASE WHEN t.id IS NOT NULL THEN CASE WHEN t.chat_id LIKE '-%' THEN 'group' ELSE 'private' END END,
  CASE WHEN c.operation='forward_relation' AND j.kind='forward_relation'
       THEN json_extract(j.payload,'$.scope') END,
+ CASE WHEN c.operation IN ('group_history_intent','group_history_audit') THEN 'group' END,
  'unknown') END scope,
  COALESCE(c.cost_usd,0)+COALESCE(c.search_cost_usd,0) known_cost_usd,
  CASE WHEN c.cost_usd IS NULL OR (c.research_run_id IS NOT NULL AND c.search_cost_usd IS NULL)
@@ -46,7 +48,8 @@ WITH calls AS (
  LEFT JOIN research_runs r ON r.id=c.research_run_id
  LEFT JOIN media_runs v ON v.id=c.media_run_id
  LEFT JOIN avatar_runs a ON a.id=c.avatar_run_id
- LEFT JOIN jobs j ON j.id=c.job_id LEFT JOIN events e ON e.id=j.event_id
+ LEFT JOIN jobs j ON j.id=COALESCE(c.job_id,CASE WHEN c.operation='group_history_audit'
+ THEN c.request_job_id END) LEFT JOIN events e ON e.id=j.event_id
 ), selected AS (SELECT * FROM calls WHERE created_at>=? AND created_at<=?
  AND (?='' OR bot_id=? OR (bot_id='' AND task='vpn_preview'))
  AND (?='all' OR scope=?) AND (?='' OR chat_id=?))

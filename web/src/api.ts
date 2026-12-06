@@ -201,6 +201,7 @@ export type DialogDetail = DialogItem & {
     invalidated?: boolean;
     verbatim_quote?: boolean;
     context_budget?: ContextBudget;
+    group_history?: { plan: { attribution: boolean } };
     task_state?: {
       fields: { kind: string; message_id: number; quote: string }[];
     };
