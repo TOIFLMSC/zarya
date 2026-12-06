@@ -27,7 +27,6 @@ from zarya.telegram_store import row, stamp
 INTENT = "group_history_intent"
 ANSWER = "group_history_answer"
 AUDIT = "group_history_audit"
-MAX_MESSAGES = 350
 DEFAULT_MESSAGES = 100
 MAX_MESSAGE_CHARS = 800
 PLAN_FAILURE = "Не получилось понять, какие сообщения нужно разобрать. Повтори запрос."
@@ -132,7 +131,9 @@ async def previous(
         return None
     saved = await row(
         conn,
-        "SELECT json_extract(r.snapshot,'$.group_history.plan'),r.id,o.id,o.payload,r.job_id "
+        "SELECT json_extract(r.snapshot,'$.group_history.plan'),r.id,o.id,o.payload,r.job_id,"
+        "CASE WHEN json_type(r.snapshot,'$.group_history.more') IS NOT NULL THEN "
+        "(SELECT COUNT(*) FROM json_each(r.snapshot,'$.group_history.speaker_by_message')) END "
         "FROM dialogue_runs r "
         "JOIN outbox o ON o.job_id=r.job_id AND o.state='sent' AND o.access_version=? "
         "WHERE r.bot_id=? AND r.chat_id=? AND r.thread_id IS ? AND r.mode='live' "
@@ -163,6 +164,10 @@ async def previous(
     if not await previous_current(conn, bot, chat, grant, proof):
         return None
     plan = json.loads(saved[0])
+    # Older snapshots kept the requested count even when fewer sources were read.
+    actual_legacy_count = saved[5]
+    if actual_legacy_count is not None:
+        plan["limit"] = actual_legacy_count
     if target:
         plan["previous_text"] = json.loads(saved[3]).get("text", "")[:2500]
     else:
@@ -351,9 +356,12 @@ async def select(
     previous_plan = parent[0] if parent and decision["follow_up"] else {}
     period = decision["period"] or previous_plan.get("period", "recent")
     limit = decision["limit"]
-    if limit is None:
-        limit = previous_plan.get("limit", MAX_MESSAGES if period == "today" else DEFAULT_MESSAGES)
-    limit = max(1, limit)
+    if limit is not None:
+        limit = max(1, limit)
+    else:
+        limit = previous_plan.get("limit")
+        if limit is None and period == "recent":
+            limit = DEFAULT_MESSAGES
     before = previous_plan.get("before", message["message_id"])
     tz = datetime.strptime(offset, "%z").tzinfo
     anchor = previous_plan.get("anchor", message.get("date") or time.time())
@@ -368,44 +376,44 @@ async def select(
     if period == "today":
         conditions += f"AND json_extract({UPDATE_MESSAGE},'$.date') BETWEEN ? AND ? "
         args.extend([int(day.timestamp()), int(anchor)])
-    selected_limit = min(limit, MAX_MESSAGES)
-    async with conn.execute(
-        "SELECT p.message_id,p.event_id,p.received_at,p.sender_id,e.payload "
-        + conditions
-        + "ORDER BY p.message_id DESC LIMIT ?",
-        (*args, selected_limit + 1),
-    ) as cursor:
-        records = list(await cursor.fetchall())
+    # SQLite LIMIT is a signed 64-bit integer. A negative value reads all matching rows.
+    sql_limit = -1 if limit is None else min(limit, 2**63 - 1)
     entries, refs = [], []
     speakers: dict[str, dict[str, Any]] = {}
-    for mid, event, received, author, raw in reversed(records[:selected_limit]):
-        update = json.loads(raw)
-        item = update.get("edited_message") or update.get("message") or {}
-        sender = item.get("from") or {}
-        if str(sender.get("id")) != author:
-            continue
-        speaker = speakers.setdefault(
-            author,
-            {
-                "id": len(speakers) + 1,
-                "name": " ".join(
-                    str(sender.get(k) or "") for k in ("first_name", "last_name")
-                ).strip()[:80]
-                or "Участник",
-            },
-        )
-        visible, partial = extract_content(item, MAX_MESSAGE_CHARS)
-        entries.append(
-            {
-                "message_id": mid,
-                "speaker": speaker["id"],
-                "sent_at": item.get("date"),
-                "forwarded": forwarded(item),
-                "text": visible,
-                "partial": partial,
-            }
-        )
-        refs.append({"message_id": mid, "event_id": event, "received_at": received})
+    async with conn.execute(
+        "SELECT * FROM (SELECT p.message_id,p.event_id,p.received_at,p.sender_id,e.payload "
+        + conditions
+        + "ORDER BY p.message_id DESC LIMIT ?) ORDER BY message_id",
+        (*args, sql_limit),
+    ) as cursor:
+        async for mid, event, received, author, raw in cursor:
+            update = json.loads(raw)
+            item = update.get("edited_message") or update.get("message") or {}
+            sender = item.get("from") or {}
+            if str(sender.get("id")) != author:
+                continue
+            speaker = speakers.setdefault(
+                author,
+                {
+                    "id": len(speakers) + 1,
+                    "name": " ".join(
+                        str(sender.get(k) or "") for k in ("first_name", "last_name")
+                    ).strip()[:80]
+                    or "Участник",
+                },
+            )
+            visible, partial = extract_content(item, MAX_MESSAGE_CHARS)
+            entries.append(
+                {
+                    "message_id": mid,
+                    "speaker": speaker["id"],
+                    "sent_at": item.get("date"),
+                    "forwarded": forwarded(item),
+                    "text": visible,
+                    "partial": partial,
+                }
+            )
+            refs.append({"message_id": mid, "event_id": event, "received_at": received})
     plan = {
         "before": before,
         "limit": limit,
@@ -422,7 +430,6 @@ async def select(
         "forwarded": [m["message_id"] for m in entries if m["forwarded"]],
         "partial": sum(m["partial"] for m in entries),
         "without_text": sum(not m["text"] for m in entries),
-        "more": len(records) > selected_limit,
         "previous_text": previous_plan.get("previous_text", ""),
         "requester_speaker": (speakers.get(str(message.get("from", {}).get("id"))) or {}).get("id"),
     }
@@ -564,11 +571,10 @@ def render(
     plan = info["plan"]
     coverage = f"За {info['date']}" if info["date"] else "По ленте"
     limit = plan["limit"]
-    coverage += f" · {len(source_map)} из {limit} запрошенных сообщений."
-    if limit > MAX_MESSAGES:
-        coverage += f" Максимум на одну сводку — {MAX_MESSAGES}."
-    elif info.get("more") and plan["period"] == "today" and limit == MAX_MESSAGES:
-        coverage += " В сохранённой ленте за этот день есть более ранние сообщения."
+    if limit is None:
+        coverage += f" · обработано сообщений — {len(source_map)}."
+    else:
+        coverage += f" · {len(source_map)} из {limit} запрошенных сообщений."
     if info["without_text"] or info["partial"]:
         coverage += (
             f" Без доступного текста — {info['without_text']}, "
