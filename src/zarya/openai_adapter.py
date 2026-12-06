@@ -11,6 +11,11 @@ RATES = {
     "gpt-6-luna": (0.10, 0.01, 0.125, 0.50),
     "gpt-6.1-sol": (2.0, 0.10, 2.50, 10.0),
 }
+LIMIT_NOTICES = {
+    "insufficient_quota": "Сейчас не могу ответить. Квота OpenAI для Зари исчерпана.",
+    "rate_limit_exceeded": "OpenAI временно ограничил число запросов. Попробуй чуть позже.",
+    "http_429": "OpenAI отклонил запрос из-за ограничения API. Ответ пока не получился.",
+}
 
 
 def pricing_model(model: str) -> str | None:
@@ -50,13 +55,20 @@ class TokenCountResult:
     error: str | None = None
 
 
-def context_error(exc: APIStatusError) -> bool:
+def status_error(exc: APIStatusError) -> str:
     body = exc.body
     if isinstance(body, dict):
         nested = body.get("error")
-        code = nested.get("code") if isinstance(nested, dict) else body.get("code")
-        return code in {"context_length_exceeded", "context_window_exceeded"}
-    return False
+        detail = nested if isinstance(nested, dict) else body
+        if detail.get("code") in ("context_length_exceeded", "context_window_exceeded"):
+            return "context_overflow"
+        if exc.status_code == 429:
+            codes = (detail.get("code"), detail.get("type"))
+            if "insufficient_quota" in codes or "billing_hard_limit_reached" in codes:
+                return "insufficient_quota"
+            if "rate_limit_exceeded" in codes:
+                return "rate_limit_exceeded"
+    return f"http_{exc.status_code}"
 
 
 class ModelAdapter(Protocol):
@@ -187,7 +199,7 @@ class OpenAIAdapter:
             rejected = exc.status_code in {400, 401, 403, 404, 422, 429}
             return ModelResult(
                 state="rejected" if rejected else "unknown",
-                error="context_overflow" if context_error(exc) else f"http_{exc.status_code}",
+                error=status_error(exc),
                 request_id=exc.request_id,
             )
         except (APIConnectionError, TimeoutError):
@@ -206,9 +218,10 @@ class OpenAIAdapter:
                 return TokenCountResult("rejected", error="invalid_count")
             return TokenCountResult("completed", result.input_tokens)
         except APIStatusError as exc:
+            error = status_error(exc)
             return TokenCountResult(
-                "overflow" if context_error(exc) else "rejected",
-                error="context_overflow" if context_error(exc) else f"http_{exc.status_code}",
+                "overflow" if error == "context_overflow" else "rejected",
+                error=error,
             )
         except (APIConnectionError, TimeoutError):
             return TokenCountResult("unknown", error="count_connection_uncertain")

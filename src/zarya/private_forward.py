@@ -9,7 +9,13 @@ from typing import Any
 import aiosqlite
 
 from zarya.dialogue_logic import explicit_reply, topic_id
-from zarya.openai_adapter import ModelAdapter, ModelResult, estimate_cost, pricing_profile
+from zarya.openai_adapter import (
+    LIMIT_NOTICES,
+    ModelAdapter,
+    ModelResult,
+    estimate_cost,
+    pricing_profile,
+)
 from zarya.source_material import FORWARD_QUESTION_WAIT, accepted, album_message_ids, one
 from zarya.source_material import valid as valid_sources
 from zarya.telegram_content import CONTENT_LIMIT, content_text, forwarded
@@ -337,9 +343,40 @@ async def finish(
         ),
     )
     cur = await conn.execute("UPDATE jobs SET state='done' WHERE id=? AND state='running'", (job,))
-    if cur.rowcount != 1 or not together or not await sources_current(conn, work):
+    notice = LIMIT_NOTICES.get(result.error or "") if result.state == "rejected" else None
+    if cur.rowcount != 1 or not (together or notice) or not await sources_current(conn, work):
         return
     comment, post = work["comment"], work["forward"]
+    if notice:
+        sources = [
+            {"message_id": ref["message_id"], "event_id": ref["event_id"]}
+            for ref in (comment, post)
+        ] + work.get("album_sources", [])
+        await conn.execute(
+            "UPDATE jobs SET state='cancelled' WHERE id IN (?,?) AND state='pending'",
+            (comment["job_id"], post["job_id"]),
+        )
+        await conn.execute(
+            "INSERT INTO outbox(job_id,bot_id,scope,chat_id,state,payload,"
+            "created_at,access_version) "
+            "SELECT ?,?,?,?,'pending',json_object('text',?,'reply_id',?,"
+            "'thread_id',json_extract(payload,'$.thread_id'),'service_notice',json('true'),"
+            "'source_manifest',json(?)),?,? "
+            "FROM jobs WHERE id=?",
+            (
+                job,
+                work["bot_id"],
+                work["scope"],
+                work["chat_id"],
+                notice,
+                comment["message_id"],
+                json.dumps(sources),
+                datetime.now(UTC).isoformat(),
+                work["access_version"],
+                comment["job_id"],
+            ),
+        )
+        return
     ref = {key: comment[key] for key in ("message_id", "event_id")}
     await conn.execute(
         "UPDATE jobs SET payload=json_set(payload,'$.post_question',json(?),"

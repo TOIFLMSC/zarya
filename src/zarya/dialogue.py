@@ -36,7 +36,13 @@ from zarya.media_logic import refs_valid as media_refs_valid
 from zarya.memory_e5 import query_identity
 from zarya.memory_logic import empty_snapshot
 from zarya.models import Settings
-from zarya.openai_adapter import ModelAdapter, ModelResult, estimate_cost, pricing_profile
+from zarya.openai_adapter import (
+    LIMIT_NOTICES,
+    ModelAdapter,
+    ModelResult,
+    estimate_cost,
+    pricing_profile,
+)
 from zarya.photo_logic import PHOTO_WAIT
 from zarya.research_intent import (
     needs_forwarded_text,
@@ -751,18 +757,24 @@ class DialogueEngine:
                     ensure_ascii=False,
                 )
             if selected_material or material["unavailable"]:
+                body = json.loads(request["input"])
+                selection = {
+                    "messages": selected_material,
+                    "unavailable": material["unavailable"],
+                }
+                if forwarded_post:
+                    body = {
+                        "current_message": body.pop("current_message"),
+                        "selected_material": selection,
+                        **body,
+                    }
+                    request["instructions"] += FORWARD_POLICY
+                else:
+                    body["selected_material"] = selection
                 request["input"] = json.dumps(
-                    {
-                        **json.loads(request["input"]),
-                        "selected_material": {
-                            "messages": selected_material,
-                            "unavailable": material["unavailable"],
-                        },
-                    },
+                    body,
                     ensure_ascii=False,
                 )
-                if forwarded_post:
-                    request["instructions"] += FORWARD_POLICY
             if research_context:
                 request["instructions"] += research_answer_policy(research_context)
                 request["input"] = json.dumps(
@@ -1086,6 +1098,11 @@ class DialogueEngine:
                     ("done" if result.state == "completed" and allowed else state, work["job_id"]),
                 )
                 service_text = context_budget.SERVICES.get(work.get("service_error", ""))
+                limit_notice = (
+                    LIMIT_NOTICES.get(result.error or "") if result.state == "rejected" else None
+                )
+                if limit_notice:
+                    service_text = limit_notice
                 if work.get("service_error") == "invalid_batch_reply":
                     service_text = message_batches.INVALID_RESPONSE
                 if result.state == "invalid" and result.error == "unknown_source":
@@ -1116,6 +1133,7 @@ class DialogueEngine:
                                     "text": service_text,
                                     "thread_id": work["thread_id"],
                                     "reply_id": work["reply_id"],
+                                    **({"service_notice": True} if limit_notice else {}),
                                 },
                                 ensure_ascii=False,
                             ),

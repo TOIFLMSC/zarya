@@ -19,10 +19,12 @@ from zarya.research_fetch import (
     SafeFetcher,
     check_target,
     telegram_navigation,
+    telegram_path,
     telegram_post_url,
 )
 from zarya.research_intent import (
     blocks_external,
+    requests_external_verification,
     research_profile,
     speaker_text,
 )
@@ -76,6 +78,14 @@ def evidence_url(value: str) -> str:
     return post_url(identifier) if identifier else checked
 
 
+def ordinary_web_page(url: str) -> bool:
+    try:
+        target = check_target(url)
+    except ValueError:
+        return False
+    return not (post_id(target) or video_id(target) or telegram_path(target))
+
+
 def source_has_evidence(source: dict[str, Any]) -> bool:
     return (
         bool(source.get("url"))
@@ -123,6 +133,7 @@ class ResearchEngine:
             return False, None
         question = str(message.get("text") or message.get("caption") or "")[:4000]
         selected_urls = urls(message, skip_navigation=True)
+        direct_web_page = bool(selected_urls) and all(map(ordinary_web_page, selected_urls))
         material = ""
         manifest = [{"message_id": message["message_id"], "event_id": event}]
         selected = (
@@ -209,6 +220,15 @@ class ResearchEngine:
         elif market_question:
             question, material, selected_urls = market_question, "", []
         speaker_question = question if quote or market_question else speaker_text(message)
+        profile = "study" if news else research_profile(speaker_question)
+        if (
+            direct_web_page
+            and not (forwarded or text_only or quote or news or market_question)
+            and profile == "answer"
+            and wants_search(speaker_question)
+            and not requests_external_verification(speaker_question)
+        ):
+            decide = True
         if decide and speaker_question != question:
             material = (material + "\n\n[Цитата или исходная запись вопроса]\n" + question)[:24000]
             question = speaker_question
@@ -244,7 +264,7 @@ class ResearchEngine:
                 settings.research_model,
                 settings.research_reasoning,
                 stamp(),
-                "study" if news else research_profile(speaker_question),
+                profile,
             ),
         )
         assert cursor.lastrowid is not None

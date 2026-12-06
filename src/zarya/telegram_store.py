@@ -976,6 +976,9 @@ class TelegramStore:
             if not value:
                 return None
             item_id, chat_id, scope, document, version, attempts, part_index, created_at = value
+            outgoing = json.loads(document)
+            manifest = outgoing.pop("source_manifest", [])
+            source_version = version
             memory_run = await row(
                 conn,
                 "SELECT snapshot FROM dialogue_runs WHERE job_id="
@@ -986,6 +989,9 @@ class TelegramStore:
             batch_reply = False
             if memory_run:
                 snapshot = json.loads(memory_run[0])
+                if snapshot.get("source_manifest"):
+                    manifest = snapshot["source_manifest"]
+                    source_version = snapshot["source_access_version"]
                 local_answer = bool(
                     snapshot.get("verbatim_quote") or snapshot.get("post_unreadable")
                 )
@@ -996,7 +1002,7 @@ class TelegramStore:
                     valid_behavior = await valid(
                         conn, bot_id, chat_id, snapshot["behavior"], delivery=True
                     )
-                    outgoing_action = json.loads(document).get("action", "text")
+                    outgoing_action = outgoing.get("action", "text")
                     current_settings = Settings.model_validate_json(
                         (await row(conn, "SELECT document FROM settings", ()))[0]
                     )
@@ -1019,19 +1025,14 @@ class TelegramStore:
                         (item_id,),
                     )
                     return None
-                if snapshot.get("source_manifest") and not await source_valid(
-                    conn,
-                    bot_id,
-                    chat_id,
-                    snapshot["source_access_version"],
-                    snapshot["source_manifest"],
-                ):
-                    await conn.execute(
-                        "UPDATE outbox SET state='cancelled',error_code='source_changed' "
-                        "WHERE state='pending' AND job_id=(SELECT job_id FROM outbox WHERE id=?)",
-                        (item_id,),
-                    )
-                    return None
+            if manifest and not await source_valid(conn, bot_id, chat_id, source_version, manifest):
+                await conn.execute(
+                    "UPDATE outbox SET state='cancelled',error_code='source_changed' "
+                    "WHERE state='pending' AND job_id=(SELECT job_id FROM outbox WHERE id=?)",
+                    (item_id,),
+                )
+                return None
+            if memory_run:
                 current_epoch = await row(
                     conn, "SELECT version FROM memory_epochs WHERE bot_id=?", (bot_id,)
                 )
@@ -1103,7 +1104,6 @@ class TelegramStore:
                 "ON CONFLICT(bot_id,chat_id) DO UPDATE SET last_attempt=excluded.last_attempt",
                 (bot_id, chat_id, time.time()),
             )
-            outgoing = json.loads(document)
             if part_index > 0 and not batch_reply:
                 outgoing["reply_id"] = None
             measured = {"delivery_check_ms": timings.elapsed(check_start)}
@@ -1152,10 +1152,12 @@ class TelegramStore:
                     "WHERE job_id=? AND state='pending' AND id>?",
                     (item[3], item_id),
                 )
+            document = json.loads(item[2])
             if (
                 state == "sent"
                 and message_id is not None
-                and json.loads(item[2]).get("action", "text") == "text"
+                and document.get("action", "text") == "text"
+                and not document.get("service_notice")
             ):
                 await conn.execute(
                     "UPDATE jobs SET typing_due=0 WHERE id=? AND EXISTS "
@@ -1172,7 +1174,6 @@ class TelegramStore:
                     (item[3],),
                 )
                 if run:
-                    document = json.loads(item[2])
                     await conn.execute(
                         "INSERT OR REPLACE INTO recent_messages VALUES (?,?,?,?,?,?,?,?,?,?)",
                         (
