@@ -26,6 +26,11 @@ class BrowserModel:
 
     async def generate(self, request):
         await asyncio.sleep(0.1)
+        if request.get("text", {}).get("format", {}).get("name") == "group_history_intent":
+            return ModelResult(text=json.dumps({
+                "use_history": False, "follow_up": False, "period": None,
+                "limit": None, "focus": "", "attribution": False,
+            }), usage={"input_tokens": 90, "output_tokens": 30})
         if request.get("text", {}).get("format", {}).get("name") == "participant_summary":
             messages = json.loads(request["input"])["original_messages"]
             return ModelResult(

@@ -204,6 +204,7 @@ def create_app(
             if config.openai_api_key and not config.dev_ui
             else None
         ),
+        group_history_offset=config.group_history_offset,
     )
     vpn_copy = VpnCopy(db, dialogue.adapter)
     if vpn:

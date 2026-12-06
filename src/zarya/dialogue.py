@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from zarya import (
     behavior,
     context_budget,
+    group_history,
     message_batches,
     message_links,
     private_forward,
@@ -103,10 +104,16 @@ PENDING_DIALOGUE = (
 
 
 class DialogueEngine:
-    def __init__(self, store: TelegramStore, adapter: ModelAdapter | None):
+    def __init__(
+        self, store: TelegramStore, adapter: ModelAdapter | None, *,
+        group_history_offset: str | None = None,
+    ):
         self.store = store
         self.db = store.db
         self.adapter = adapter
+        if group_history_offset is not None:
+            datetime.strptime(group_history_offset, "%z")
+        self.group_history_offset = group_history_offset
         self.capacity = asyncio.Semaphore(2)
         self.photos: PhotoEngine | None = None
         self.memory: MemoryEngine | None = None
@@ -239,10 +246,65 @@ class DialogueEngine:
                     measured=measured,
                     include_links=bool(quote.group("links")),
                 )
+            digest = None
+            digest_entries: list[dict[str, Any]] = []
+            digest_refs: list[dict[str, Any]] = []
+            digest_parents: list[dict[str, int]] = []
+            digest_error = None
+            if (
+                self.group_history_offset is not None
+                and should_answer
+                and payload["scope"] == "group"
+                and not payload.get("service_reply")
+                and not forwarded(message)
+                and bool(message.get("text"))
+            ):
+                intent = payload.get("group_history_intent")
+                parent = (
+                    await group_history.previous(
+                        conn, bot_id, chat_id, access_version, message, trigger,
+                        outbox_id=intent.get("previous_outbox") if intent else None,
+                    )
+                    if intent is None or intent.get("follow_up") and intent.get("previous_outbox")
+                    else None
+                )
+                if intent is None:
+                    refs = [
+                        {"message_id": m["message_id"], "event_id": m["event_id"]}
+                        for m in current_messages
+                    ] or [{"message_id": payload["message_id"], "event_id": source[0]}]
+                    return await group_history.claim(
+                        conn, {"job_id": job_id, "bot_id": bot_id, "chat_id": chat_id,
+                               "access_version": access_version, "refs": refs},
+                        message, settings.model, settings_row[0], current_messages, parent,
+                    )
+                digest_error = intent.get("error")
+                if intent.get("refs") and not await source_valid(
+                    conn, bot_id, chat_id, access_version, intent["refs"]
+                ):
+                    await conn.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,))
+                    return {"skip": True}
+                if intent.get("use_history"):
+                    if intent.get("follow_up") and parent is None:
+                        digest_error = (
+                            "Исходная сводка уже недоступна. Укажи, какую ленту разобрать."
+                        )
+                    else:
+                        history = await group_history.select(
+                            conn, bot_id, chat_id, access_version, message,
+                            self.group_history_offset, intent, parent,
+                        )
+                        digest, digest_entries, digest_refs, digest_parents = history
+                    if digest and not digest_entries:
+                        digest_error = "В сохранённой ленте за выбранный период нет сообщений."
+                if digest_error:
+                    payload["service_reply"] = True
+                    payload["service_text"] = digest_error
+                    should_answer = False
             prompts = await self.store.prompts_for(settings_row[0], conn)
             behavior_state = None
             if (should_answer or trigger == "ambient") and not (
-                payload.get("service_reply") or current_messages
+                payload.get("service_reply") or current_messages or digest
             ):
                 behavior_state = (
                     await behavior.prepare(
@@ -287,6 +349,12 @@ class DialogueEngine:
                 post_members=payload.get("post_members") if post_source else None,
                 expected_album_sources=album_sources,
             )
+            if digest or digest_error:
+                material = {
+                    "messages": [], "unavailable": False,
+                    "manifest": intent.get("refs")
+                    or [{"message_id": message["message_id"], "event_id": source[0]}],
+                }
             album_changed = bool(album_sources and material["unavailable"])
             if paired:
                 accepted_question = await accepted(
@@ -316,7 +384,7 @@ class DialogueEngine:
                 or forwarded(reply)
                 or "rich_message" in reply
                 or any(item["forwarded"] for item in material["messages"])
-            )
+            ) and not (digest or digest_error)
             post_unreadable = (
                 should_answer
                 and not payload.get("service_reply")
@@ -348,7 +416,7 @@ class DialogueEngine:
             link_route_allowed = (
                 should_answer
                 and trigger != "initiative"
-                and not (payload.get("service_reply") or current_messages)
+                and not (payload.get("service_reply") or current_messages or digest)
             )
             find_message_link = link_route_allowed and message_requests_permalink(message)
             avatar = None
@@ -358,7 +426,7 @@ class DialogueEngine:
                 and trigger != "initiative"
                 and self.avatars
                 and not find_message_link
-                and not (payload.get("service_reply") or current_messages)
+                and not (payload.get("service_reply") or current_messages or digest)
             ):
                 avatar = await self.avatars.prepare(
                     conn,
@@ -387,7 +455,7 @@ class DialogueEngine:
                     not avatar
                     and should_answer
                     and trigger != "initiative"
-                    and not (payload.get("service_reply") or current_messages)
+                    and not (payload.get("service_reply") or current_messages or digest)
                 )
                 else None
             )
@@ -549,12 +617,12 @@ class DialogueEngine:
                 and trigger != "initiative"
                 and chat_id == settings.topic_context_chat_id
                 and message.get("chat", {}).get("is_forum")
-                and not payload.get("service_reply")
+                and not (payload.get("service_reply") or digest)
                 else None
             )
             context, participant_coverage, context_refs = (
                 ([], {}, {"humans": [], "assistants": [], "media": [], "summaries": []})
-                if post_unreadable
+                if post_unreadable or digest or digest_error
                 else await select_participant(
                     conn,
                     bot_id,
@@ -569,6 +637,8 @@ class DialogueEngine:
                     thread=pilot_thread,
                 )
             )
+            context_refs["humans"].extend(digest_refs)
+            context_refs["assistants"].extend(digest_parents)
             incoming = {
                 "message_id": payload["message_id"],
                 "thread_id": thread_id,
@@ -585,7 +655,7 @@ class DialogueEngine:
                 and settings.photo_enabled
                 and not avatar
                 and not find_message_link
-                and not post_unreadable
+                and not (post_unreadable or digest or digest_error)
             ):
                 await self.photos.enrich(
                     conn,
@@ -600,7 +670,9 @@ class DialogueEngine:
                     conn, bot_id, chat_id, access_version, target_ids
                 )
             media_refs = []
-            if self.media and settings.media_enabled and not (find_message_link or post_unreadable):
+            if self.media and settings.media_enabled and not (
+                find_message_link or post_unreadable or digest or digest_error
+            ):
                 media_refs = await self.media.enrich(
                     conn,
                     bot_id,
@@ -626,7 +698,7 @@ class DialogueEngine:
                 should_answer
                 and trigger != "initiative"
                 and settings.memory_enabled
-                and not payload.get("service_reply")
+                and not (payload.get("service_reply") or digest)
                 and not avatar
             ):
                 from zarya.task_state import context as task_context
@@ -642,7 +714,7 @@ class DialogueEngine:
             memory_context: dict[str, Any] = {}
             memory_epoch = None
             retrieval: dict[str, Any] = {}
-            if self.memory:
+            if self.memory and not (digest or digest_error):
                 context_start = time.monotonic()
                 question = "\n".join(m["text"] for m in current_messages) or message_text(message)
                 memory_query = question
@@ -790,11 +862,15 @@ class DialogueEngine:
             if behavior_state:
                 behavior.configure(request, behavior_state, prompts)
             if current_messages:
-                message_batches.configure(request, current_messages)
+                if not (digest or digest_error):
+                    message_batches.configure(request, current_messages)
                 material["manifest"].extend(
                     {"message_id": m["message_id"], "event_id": m["event_id"]}
                     for m in current_messages
+                    if not any(ref["message_id"] == m["message_id"] for ref in material["manifest"])
                 )
+            if digest:
+                group_history.configure(request, digest, digest_entries)
             request = context_budget.pack(request)
             budget = context_budget.inspect(request)
             budget.update(
@@ -817,7 +893,9 @@ class DialogueEngine:
                     else {}
                 ),
                 "context": context,
-                **({"current_messages": current_messages} if current_messages else {}),
+                **({"current_messages": current_messages}
+                   if current_messages and not (digest or digest_error) else {}),
+                **({"group_history": digest} if digest else {}),
                 **({"topic_context": topic_context} if topic_context else {}),
                 **({"task_state": task_state} if task_state else {}),
                 **({"participant_context": participant_coverage} if participant_coverage else {}),
@@ -909,6 +987,7 @@ class DialogueEngine:
                                 "text": greeting,
                                 "thread_id": thread_id,
                                 "reply_id": reply_id,
+                                **({"service_notice": True} if digest_error else {}),
                             },
                             ensure_ascii=False,
                         ),
@@ -1105,6 +1184,8 @@ class DialogueEngine:
                     service_text = limit_notice
                 if work.get("service_error") == "invalid_batch_reply":
                     service_text = message_batches.INVALID_RESPONSE
+                if work.get("service_error") == "invalid_group_history_answer":
+                    service_text = group_history.ANSWER_FAILURE
                 if result.state == "invalid" and result.error == "unknown_source":
                     service_text = source_failure_text(
                         work["snapshot"].get("research") or {},
@@ -1133,7 +1214,9 @@ class DialogueEngine:
                                     "text": service_text,
                                     "thread_id": work["thread_id"],
                                     "reply_id": work["reply_id"],
-                                    **({"service_notice": True} if limit_notice else {}),
+                                    **({"service_notice": True}
+                                       if limit_notice or work["snapshot"].get("group_history")
+                                       else {}),
                                 },
                                 ensure_ascii=False,
                             ),
@@ -1375,6 +1458,9 @@ class DialogueEngine:
     async def execute(self, work: dict[str, Any]) -> None:
         if self.adapter is None:
             return
+        if work.get("route") == group_history.INTENT:
+            await self.execute_group_history_intent(work)
+            return
         if work.get("route") == private_forward.KIND:
             async with self.store.gate, self.db.transaction() as conn:
                 setting = await row(conn, "SELECT document FROM settings WHERE id=1", ())
@@ -1475,6 +1561,16 @@ class DialogueEngine:
                 await self.save_budget(work, budget)
                 work["service_error"] = "context_overflow"
             post_start = time.monotonic()
+            if work["snapshot"].get("group_history") and result.state == "completed":
+                try:
+                    result.text = group_history.render(
+                        result.text, work["snapshot"]["group_history"],
+                        json.loads(request["input"])["messages"],
+                    )
+                except ValueError:
+                    result.text = ""
+                    result.state, result.error = "invalid", "invalid_group_history_answer"
+                    work["service_error"] = result.error
             if work["snapshot"].get("current_messages") and result.state == "completed":
                 try:
                     parts = [
@@ -1534,6 +1630,38 @@ class DialogueEngine:
             result = ModelResult(state="unknown", error="provider_uncertain")
         capture()
         await self.finish(work, result, int((time.monotonic() - started) * 1000))
+
+    async def execute_group_history_intent(self, work: dict[str, Any]) -> None:
+        assert self.adapter is not None
+        started = time.monotonic()
+        async with self.store.gate, self.db.transaction() as conn:
+            setting = await row(conn, "SELECT document FROM settings WHERE id=1", ())
+            if (
+                not Settings.model_validate_json(setting[0]).dialogue_enabled
+                or not await group_history.current(conn, work)
+            ):
+                await conn.execute(
+                    "UPDATE jobs SET state='cancelled' WHERE id=?", (work["job_id"],)
+                )
+                await group_history.finish_intent(
+                    conn, work, ModelResult(state="cancelled", error="source_changed"), 0
+                )
+                return
+        interrupted = False
+        try:
+            result = await group_history.decide(self.adapter, work["request"])
+        except asyncio.CancelledError:
+            interrupted = True
+            result = ModelResult(state="unknown", error="interrupted")
+        async with self.store.gate, self.db.transaction() as conn:
+            if not await group_history.current(conn, work):
+                await conn.execute(
+                    "UPDATE jobs SET state='cancelled' WHERE id=? AND state='running'",
+                    (work["job_id"],),
+                )
+            await group_history.finish_intent(conn, work, result, int(timings.elapsed(started)))
+        if interrupted:
+            raise asyncio.CancelledError
 
     async def details(self, run_id: int) -> dict[str, Any] | None:
         value = await self.db.one(
@@ -1828,6 +1956,11 @@ class DialogueEngine:
                 saved["request"]["instructions"] += USE
             if saved.get("current_messages"):
                 message_batches.configure(saved["request"], saved["current_messages"])
+            if saved.get("group_history"):
+                group_history.configure(
+                    saved["request"], saved["group_history"],
+                    json.loads(saved["request"]["input"])["messages"],
+                )
             saved["request"] = context_budget.pack(saved["request"])
             saved["context_budget"] = context_budget.inspect(saved["request"])
             saved["context_budget"]["stage"] = "assembled"

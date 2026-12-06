@@ -13,7 +13,7 @@ WITH calls AS (
  SELECT c.id,c.model,c.state,c.created_at,c.latency_ms,c.cost_usd,c.search_cost_usd,
  c.error_code,c.settings_version,
  CASE WHEN c.context_count_run_id IS NOT NULL THEN 'context_count'
- WHEN c.operation IN ('vpn_copy','vpn_preview') THEN c.operation
+ WHEN c.operation IN ('vpn_copy','vpn_preview','group_history_intent') THEN c.operation
  WHEN c.operation='preflight' THEN 'context_preflight'
  WHEN c.avatar_run_id IS NOT NULL THEN 'avatar'
  WHEN c.research_run_id IS NOT NULL THEN 'research'
@@ -34,6 +34,7 @@ WITH calls AS (
  CASE WHEN t.id IS NOT NULL THEN CASE WHEN t.chat_id LIKE '-%' THEN 'group' ELSE 'private' END END,
  CASE WHEN c.operation='forward_relation' AND j.kind='forward_relation'
       THEN json_extract(j.payload,'$.scope') END,
+ CASE WHEN c.operation='group_history_intent' THEN 'group' END,
  'unknown') END scope,
  COALESCE(c.cost_usd,0)+COALESCE(c.search_cost_usd,0) known_cost_usd,
  CASE WHEN c.cost_usd IS NULL OR (c.research_run_id IS NOT NULL AND c.search_cost_usd IS NULL)

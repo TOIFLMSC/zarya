@@ -54,6 +54,7 @@ const names: Record<string, string> = {
   photo: "Фото",
   memory: "Память",
   participant_summary: "Персональные сводки",
+  group_history_intent: "Запрос к групповой ленте",
   task_state: "Состояние задач",
   context_preflight: "Проверка вместимости",
   vpn_copy: "Уведомление VPN",
