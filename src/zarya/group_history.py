@@ -70,6 +70,11 @@ DIRECT_ADDRESS = re.compile(
 )
 SPEAKER_LABEL = re.compile(r"\bучастник\w*\s+(?:№\s*)?\d+", re.I)
 UNVERIFIED_QUOTE = re.compile(r'["«»“”„]')
+ATTRIBUTION_TEXT = re.compile(
+    r"\b(?:по (?:словам|мнению)|со слов|считает|считала?|утвержда(?:ет|ла?)|"
+    r"сказала?|писала?|написала?|предложила?|попросила?|заявила?)\b",
+    re.I,
+)
 
 
 class Plan(BaseModel):
@@ -152,18 +157,8 @@ async def previous(
     )
     if not saved:
         return None
-    from zarya.memory_context import valid_snapshot
-
     proof = {"run_id": saved[1], "outbox_id": saved[2]}
-    if not await valid_snapshot(
-        conn,
-        bot,
-        {
-            "retrieval_chat_id": chat,
-            "source_access_version": grant,
-            "context_refs": {"humans": [], "assistants": [proof], "media": []},
-        },
-    ):
+    if not await previous_current(conn, bot, chat, grant, proof):
         return None
     plan = json.loads(saved[0])
     if target:
@@ -176,6 +171,22 @@ async def previous(
         ) as cursor:
             plan["previous_text"] = "\n".join(x[0] for x in await cursor.fetchall() if x[0])[:2500]
     return plan, proof
+
+
+async def previous_current(
+    conn: aiosqlite.Connection, bot: str, chat: str, grant: int, proof: dict[str, int]
+) -> bool:
+    from zarya.memory_context import valid_snapshot
+
+    return await valid_snapshot(
+        conn,
+        bot,
+        {
+            "retrieval_chat_id": chat,
+            "source_access_version": grant,
+            "context_refs": {"humans": [], "assistants": [proof], "media": []},
+        },
+    )
 
 
 async def claim(
@@ -195,6 +206,13 @@ async def claim(
     )
     if reply:
         work["refs"] = work["refs"] + [{"message_id": target, "event_id": reply[0]}]
+    questions = []
+    for item in batch:
+        current = await accepted(
+            conn, work["bot_id"], work["chat_id"], work["access_version"], item["message_id"]
+        )
+        if current and item["event_id"] == current[0]:
+            questions.append(speaker_text(current[1]))
     request = {
         "model": model,
         "reasoning": {"effort": "low"},
@@ -204,9 +222,7 @@ async def claim(
         "text": output_format(INTENT, Plan),
         "input": json.dumps(
             {
-                "question": [speaker_text({"text": item["text"]}) for item in batch]
-                if batch
-                else speaker_text(message),
+                "question": questions if batch else speaker_text(message),
                 "reply": {
                     "text": extract_content(reply[1], 600)[0],
                     "forwarded": forwarded(reply[1]),
@@ -241,6 +257,7 @@ async def claim(
         "request": request,
         "skip": False,
         "previous_outbox": parent[1]["outbox_id"] if parent else None,
+        "previous_proof": parent[1] if parent else None,
     }
 
 
@@ -303,6 +320,16 @@ async def current(conn: aiosqlite.Connection, work: dict[str, Any]) -> bool:
         and active[0] == "running"
         and await source_valid(
             conn, work["bot_id"], work["chat_id"], work["access_version"], work["refs"]
+        )
+        and (
+            not work.get("previous_proof")
+            or await previous_current(
+                conn,
+                work["bot_id"],
+                work["chat_id"],
+                work["access_version"],
+                work["previous_proof"],
+            )
         )
     )
 
@@ -441,15 +468,8 @@ def render(raw: str, info: dict[str, Any], entries: list[dict[str, Any]]) -> str
     for point in digest.points:
         text = " ".join(point.text.split())
         attribution = plan["attribution"]
-        if not attribution and (
-            not text
-            or DIRECT_ADDRESS.search(text)
-            or SPEAKER_LABEL.search(text)
-            or UNVERIFIED_QUOTE.search(text)
-            or participant_names.intersection(re.findall(r"[\w-]+", text))
-        ):
-            raise ValueError("unverified group history attribution")
         speakers: set[str] = set()
+        originals = []
         if attribution and point.quote is None:
             raise ValueError("missing group history quotation")
         if point.quote is not None and (
@@ -466,9 +486,25 @@ def render(raw: str, info: dict[str, Any], entries: list[dict[str, Any]]) -> str
             qualifier = (
                 f" (участник {source.speaker})" if list(names.values()).count(speaker) > 1 else ""
             )
-            speakers.add(role + speaker + qualifier)
+            label = role + speaker + qualifier
+            speakers.add(label)
+            originals.append((label, texts.get(source.message_id, "")))
         if attribution:
             lines.append(f"• {', '.join(sorted(speakers))} — «{point.quote}»")
+            continue
+        if (
+            not text
+            or DIRECT_ADDRESS.search(text)
+            or SPEAKER_LABEL.search(text)
+            or UNVERIFIED_QUOTE.search(text)
+            or ATTRIBUTION_TEXT.search(text)
+            or participant_names.intersection(re.findall(r"[\w-]+", text))
+        ):
+            source_label, exact = next(((label, raw) for label, raw in originals if raw), ("", ""))
+            if exact:
+                lines.append(
+                    f"• {source_label} — «{exact[:250]}»" + ("…" if len(exact) > 250 else "")
+                )
             continue
         if point.quote is not None:
             text += f" «{point.quote}»"

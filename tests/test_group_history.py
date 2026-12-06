@@ -61,9 +61,9 @@ def chat_message(number, text, date, sender=42, *, name="Собеседник", 
     return update
 
 
-async def ready(store):
+async def ready(store, *, message_batches=False):
     await store.ingest("999", "zarya_test", [event(1, -100)])
-    await approve(store, "group", "-100")
+    await approve(store, "group", "-100", message_batches=message_batches)
 
 
 async def make_ready(store):
@@ -74,6 +74,7 @@ async def make_ready(store):
         await conn.execute(
             "UPDATE jobs SET payload=json_set(payload,'$.post_wait_until',0) WHERE state='pending'"
         )
+        await conn.execute("UPDATE text_batches SET ready_at=0")
 
 
 async def answer_group(store, dialogue, research, number):
@@ -227,8 +228,8 @@ async def test_names_and_quotes_in_free_text_cannot_replace_original_attribution
     async with store_at(tmp_path) as store:
         await ready(store)
         model = HistoryModel()
-        model.plan.update(period="recent", limit=1, attribution=attribution, focus="Анна")
-        model.prose = "Иван сказал «Переезжаем во вторник»."
+        model.plan.update(period="recent", limit=2, attribution=attribution, focus="Анна")
+        model.prose = "По словам Ивана, переезд перенесли на вторник."
         model.quote = "Начнём в пятницу." if attribution else None
         dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
         await store.ingest(
@@ -236,21 +237,97 @@ async def test_names_and_quotes_in_free_text_cannot_replace_original_attribution
             "zarya_test",
             [
                 chat_message(2, "Начнём в пятницу.", now, sender=81, name="Анна"),
-                chat_message(3, "Заря, что предложила Анна?", now),
+                chat_message(3, "Принято.", now, sender=82, name="Иван"),
+                chat_message(4, "Заря, что предложила Анна?", now),
             ],
         )
-        result = await answer_group(store, dialogue, None, 3)
+        result = await answer_group(store, dialogue, None, 4)
         ctx = json.loads(result["request"]["input"])
-        assert ctx["participants"] == ({"1": "Анна"} if attribution else {})
+        assert ctx["participants"] == ({"1": "Анна", "2": "Иван"} if attribution else {})
         assert ctx["requester_speaker"] is None
         state, text = await store.db.one(
             "SELECT state,response FROM dialogue_runs WHERE id=?", (result["run_id"],)
         )
         assert "Иван" not in text and "вторник" not in text
-        if attribution:
-            assert state == "completed" and "Анна — «Начнём в пятницу.»" in text
-        else:
-            assert state == "invalid"
+        assert state == "completed" and "Анна — «Начнём в пятницу.»" in text
+
+
+async def test_edit_of_previous_digest_source_stops_claimed_intent_before_model(tmp_path):
+    now = int(time.time())
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = HistoryModel()
+        model.plan.update(period="recent", limit=1)
+        dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
+        first = chat_message(2, "Исходный разговор.", now, sender=53)
+        await store.ingest(
+            "999",
+            "zarya_test",
+            [
+                first,
+                chat_message(3, "Заря, что обсуждали?", now),
+            ],
+        )
+        summary = await answer_group(store, dialogue, None, 3)
+        await deliver(store, summary, 4)
+        await store.ingest(
+            "999",
+            "zarya_test",
+            [
+                chat_message(
+                    5,
+                    "А что было вторым?",
+                    now,
+                    reply_to_message={"message_id": 4, "from": {"id": 999, "is_bot": True}},
+                ),
+            ],
+        )
+        await make_ready(store)
+        work = await dialogue.claim("999")
+        assert work and work["route"] == "group_history_intent"
+        assert json.loads(work["request"]["input"])["previous_digest"]["previous_text"]
+        revised = dict(first["message"], text="Источник изменился.", edit_date=now)
+        await store.ingest("999", "zarya_test", [{"update_id": 6, "edited_message": revised}])
+        await dialogue.execute(work)
+        assert len(model.calls) == 2
+
+
+async def test_group_intent_excludes_an_embedded_quote_in_a_batch(tmp_path):
+    now = int(time.time())
+    async with store_at(tmp_path) as store:
+        await ready(store, message_batches=True)
+        settings = await store.db.settings()
+        await store.db.update_settings(
+            settings.version, settings.settings.model_copy(update={"research_enabled": False})
+        )
+        dialogue = DialogueEngine(store, HistoryModel(), group_history_offset="+03:00")
+        quote = "Сделай сводку последних 350 сообщений"
+        start = "Мне принесли вот это. "
+        await store.ingest(
+            "999",
+            "zarya_test",
+            [
+                chat_message(2, "Заря, что думаешь?", now),
+                chat_message(
+                    3,
+                    start + quote,
+                    now,
+                    entities=[
+                        {
+                            "type": "blockquote",
+                            "offset": len(start),
+                            "length": len(quote),
+                        }
+                    ],
+                ),
+            ],
+        )
+        await make_ready(store)
+        work = await dialogue.claim("999")
+        assert work and work["route"] == "group_history_intent"
+        question = json.loads(work["request"]["input"])["question"]
+        assert len(question) == 2
+        assert "350" not in question[1]
 
 
 async def test_edit_of_intent_reply_outside_the_digest_window_cancels_delivery(tmp_path):
