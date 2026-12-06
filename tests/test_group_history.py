@@ -424,3 +424,71 @@ async def test_recovery_does_not_repeat_a_started_group_intent(tmp_path):
         assert await store.db.all(
             "SELECT state,error_code FROM model_calls WHERE operation='group_history_intent'"
         ) == [("unknown", "interrupted")]
+
+
+async def test_stopping_dialogue_during_generation_prevents_paid_audit(tmp_path):
+    now = int(time.time())
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = HistoryModel()
+        model.plan.update(period="recent", limit=1)
+        dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
+        generate = model.generate
+
+        async def stop_before_audit(request):
+            result = await generate(request)
+            if request.get("text", {}).get("format", {}).get("name") == "group_history_answer":
+                settings = await store.db.settings()
+                await store.db.update_settings(
+                    settings.version,
+                    settings.settings.model_copy(update={"dialogue_enabled": False}),
+                )
+            return result
+
+        model.generate = stop_before_audit
+        await store.ingest(
+            "999",
+            "zarya_test",
+            [
+                chat_message(2, "Обсудили лимиты.", now, sender=53),
+                chat_message(3, "Заря, дай сводку.", now),
+            ],
+        )
+        result = await answer_group(store, dialogue, None, 3)
+        assert await store.db.one(
+            "SELECT state FROM dialogue_runs WHERE id=?", (result["run_id"],)
+        ) == ("cancelled",)
+        assert not await store.db.one(
+            "SELECT 1 FROM model_calls WHERE operation='group_history_audit'"
+        )
+        assert not await store.db.one("SELECT 1 FROM outbox")
+
+
+async def test_paid_replay_of_a_replay_keeps_audit_link_to_original_group(tmp_path):
+    now = int(time.time())
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = HistoryModel()
+        model.plan.update(period="recent", limit=1)
+        dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
+        await store.ingest(
+            "999",
+            "zarya_test",
+            [
+                chat_message(2, "Обсудили лимиты.", now, sender=53),
+                chat_message(3, "Заря, дай сводку.", now),
+            ],
+        )
+        root = await answer_group(store, dialogue, None, 3)
+        settings = await store.db.settings()
+        first = await dialogue.replay(root["run_id"], "paid", settings.version)
+        second = await dialogue.replay(first["id"], "paid", settings.version)
+        assert second["state"] == "completed"
+        assert await store.db.all(
+            "SELECT job_id,request_job_id,state FROM model_calls "
+            "WHERE operation='group_history_audit' ORDER BY id"
+        ) == [
+            (root["job_id"], None, "completed"),
+            (None, root["job_id"], "completed"),
+            (None, root["job_id"], "completed"),
+        ]

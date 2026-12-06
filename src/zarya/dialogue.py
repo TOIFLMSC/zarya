@@ -295,6 +295,7 @@ class DialogueEngine:
                             self.group_history_offset, intent, parent,
                         )
                         digest, digest_entries, digest_refs, digest_parents = history
+                        digest["source_job_id"] = job_id
                     if digest and not digest_entries:
                         digest_error = "В сохранённой ленте за выбранный период нет сообщений."
                 if digest_error:
@@ -1673,16 +1674,12 @@ class DialogueEngine:
         info: dict[str, Any],
         by_id: dict[int, dict[str, Any]],
     ) -> set[int]:
-        from zarya.memory_context import valid_snapshot
-
         assert self.adapter is not None
         snapshot = work["snapshot"]
         model = work["request"]["model"]
+        request = group_history.audit_request(model, digest, info, by_id)
         async with self.store.gate, self.db.transaction() as conn:
-            if not await valid_snapshot(conn, work["bot_id"], snapshot) or not await source_valid(
-                conn, work["bot_id"], work["chat_id"], snapshot["source_access_version"],
-                snapshot["source_manifest"],
-            ):
+            if not await self.request_current(conn, work):
                 return set()
             identifier = await group_history.start_audit(
                 conn, work.get("job_id"), work.get("source_job_id"),
@@ -1692,7 +1689,6 @@ class DialogueEngine:
         approved: set[int] = set()
         interrupted = False
         try:
-            request = group_history.audit_request(model, digest, info, by_id)
             result = await group_history.decide(self.adapter, request, group_history.AUDIT)
             approved = group_history.approved(result, len(digest.points))
         except asyncio.CancelledError:
@@ -2085,7 +2081,10 @@ class DialogueEngine:
                         "mode": mode,
                         "bot_id": original["bot_id"],
                         "chat_id": original["chat_id"],
-                        "source_job_id": original["job_id"],
+                        "source_job_id": (
+                            saved.get("group_history", {}).get("source_job_id")
+                            or original["job_id"]
+                        ),
                         "request": saved["request"],
                         "snapshot": saved,
                     }
