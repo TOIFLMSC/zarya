@@ -569,7 +569,9 @@ class TelegramStore:
                     kept_batch_edit = False
                     if batch_member and batch_member[2]:
                         leader = batch_member[0]
-                        kept_batch_edit = message_batches.eligible(message, settings)
+                        kept_batch_edit = trigger != "other_addressee" and message_batches.eligible(
+                            message, settings
+                        )
                         # Move the pending member before memory erases the old event.
                         if kept_batch_edit:
                             await message_batches.replace(
@@ -668,24 +670,34 @@ class TelegramStore:
                         )
                     )
                     if (
-                        trigger == "ambient"
-                        and not edited
-                        and scope == "group"
-                        and thread_id is None
-                        and not message.get("chat", {}).get("is_forum")
-                        and explicit_reply(message)
+                        scope == "group"
+                        and (
+                            (
+                                trigger == "other_addressee"
+                                and (
+                                    not edited or replacement or (batch_member and batch_member[2])
+                                )
+                            )
+                            or (
+                                not edited
+                                and trigger == "ambient"
+                                and thread_id is None
+                                and not message.get("chat", {}).get("is_forum")
+                                and explicit_reply(message)
+                            )
+                        )
                     ):
-                        # An explicit reply elsewhere ends the implicit continuation.
+                        # A message addressed elsewhere ends the implicit continuation.
                         await conn.execute(
                             "DELETE FROM active_dialogues WHERE bot_id=? AND chat_id=? "
-                            "AND thread_id=0 AND sender_id=?",
-                            (bot_id, subject, sender_id),
+                            "AND thread_id=? AND sender_id=?",
+                            (bot_id, subject, thread_id or 0, sender_id),
                         )
                         await conn.execute(
                             "UPDATE text_batches SET ready_at=? WHERE bot_id=? AND chat_id=? "
-                            "AND thread_id=0 AND sender_id=? AND access_version=? "
+                            "AND thread_id=? AND sender_id=? AND access_version=? "
                             "AND sealed=0 AND ready_at>?",
-                            (now, bot_id, subject, sender_id, access[1], now),
+                            (now, bot_id, subject, thread_id or 0, sender_id, access[1], now),
                         )
                         # Earlier replies can still be delivered, but must not reopen this window.
                         await conn.execute(
@@ -696,12 +708,15 @@ class TelegramStore:
                             "AND o.chat_id=? AND o.state IN ('pending','sending')) "
                             "AND j.kind='telegram' AND j.event_id<? AND j.access_version=? "
                             "AND json_extract(j.payload,'$.sender_id')=? "
-                            "AND json_extract(j.payload,'$.thread_id') IS NULL "
+                            "AND COALESCE(json_extract(j.payload,'$.thread_id'),0)=? "
                             "AND json_extract(j.payload,'$.trigger') "
                             "IN ('name','mention','reply','continuation') "
                             "AND EXISTS (SELECT 1 FROM events e WHERE e.id=j.event_id "
                             "AND e.bot_id=? AND e.chat_id=?)",
-                            (bot_id, subject, event_id, access[1], sender_id, bot_id, subject),
+                            (
+                                bot_id, subject, event_id, access[1], sender_id, thread_id or 0,
+                                bot_id, subject,
+                            ),
                         )
                     elif trigger == "ambient" and not edited and not message.get("photo"):
                         active = await row(
@@ -802,17 +817,21 @@ class TelegramStore:
                         "thread_id": thread_id,
                         "message_id": message.get("message_id"),
                         "trigger": (
-                            replacement[1] if replacement else "edited" if edited else trigger
+                            trigger if trigger == "other_addressee"
+                            else replacement[1] if replacement else "edited" if edited else trigger
                         ),
                         "sender_id": sender_id,
                     }
-                    if replacement:
+                    if replacement and trigger != "other_addressee":
                         payload.update(replacement[2])
                     if service_text is not None:
                         payload["service_text"] = service_text
                     if batch_member:
                         old_job, old_trigger, open_batch = batch_member
-                        if not open_batch or kept_batch_edit or not message.get("text"):
+                        if (
+                            not open_batch or kept_batch_edit or not message.get("text")
+                            or trigger == "other_addressee"
+                        ):
                             continue
                         payload["trigger"] = (
                             old_trigger if old_trigger in message_batches.DIRECT else "continuation"
@@ -854,6 +873,7 @@ class TelegramStore:
                         and not edited
                         and scope == "group"
                         and access[3]
+                        and trigger != "other_addressee"
                         and settings.dialogue_enabled
                         and not payload["service_reply"]
                         and message_batches.eligible(message, settings)

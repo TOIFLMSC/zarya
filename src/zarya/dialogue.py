@@ -25,6 +25,7 @@ from zarya.dialogue_logic import (
     TOPIC_CONTEXT_POLICY,
     answer_mode,
     delivery_chunks,
+    direct_trigger,
     explicit_reply,
     instructions,
     message_text,
@@ -193,6 +194,14 @@ class DialogueEngine:
             trigger = payload.get("trigger", "legacy")
             if trigger == "shared_post":
                 trigger = "private"
+            if (
+                payload["scope"] == "group"
+                and trigger in {"ambient", "continuation", "name"}
+                and direct_trigger(
+                    message, bot_id, payload.get("bot_username", ""), settings.display_name
+                ) == "other_addressee"
+            ):
+                trigger = payload["trigger"] = "other_addressee"
             sender_id = str(message.get("from", {}).get("id", ""))
             thread_id = topic_id(message)
             quote = verbatim_quote.match(
@@ -212,7 +221,10 @@ class DialogueEngine:
                 (bot_id, chat_id, payload["message_id"]),
             )
             source = await row(conn, "SELECT event_id FROM jobs WHERE id=?", (job_id,))
-            batch = await message_batches.freeze(conn, job_id, bot_id, chat_id, access_version)
+            batch = await message_batches.freeze(
+                conn, job_id, bot_id, chat_id, access_version,
+                address=(payload.get("bot_username", ""), settings.display_name),
+            )
             if batch is not None and (
                 not batch
                 or batch[0]["message_id"] != payload["message_id"]
@@ -257,6 +269,8 @@ class DialogueEngine:
             digest_refs: list[dict[str, Any]] = []
             digest_parents: list[dict[str, int]] = []
             digest_error = None
+            assistant_reply = None
+            assistant_proof = None
             if (
                 self.group_history_offset is not None
                 and should_answer
@@ -290,6 +304,12 @@ class DialogueEngine:
                 ):
                     await conn.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,))
                     return {"skip": True}
+                assistant_proof = intent.get("reply_proof")
+                if assistant_proof and not await group_history.previous_current(
+                    conn, bot_id, chat_id, access_version, assistant_proof
+                ):
+                    await conn.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,))
+                    return {"skip": True}
                 if intent.get("use_history"):
                     if intent.get("follow_up") and parent is None:
                         digest_error = (
@@ -302,8 +322,16 @@ class DialogueEngine:
                         )
                         digest, digest_entries, digest_refs, digest_parents = history
                         digest["source_job_id"] = job_id
-                    if digest and not digest_entries:
-                        digest_error = "В сохранённой ленте за выбранный период нет сообщений."
+                        digest["question"] = (
+                            [item["text"] for item in current_messages]
+                            if current_messages else speaker_text(message)
+                        )
+                        if not digest_entries:
+                            digest_error = "В сохранённой ленте за выбранный период нет сообщений."
+                elif intent.get("reply_only"):
+                    assistant_reply, assistant_proof = await group_history.replied_answer(
+                        conn, bot_id, chat_id, access_version, message
+                    )
                 if digest_error:
                     payload["service_reply"] = True
                     payload["service_text"] = digest_error
@@ -423,6 +451,7 @@ class DialogueEngine:
             link_route_allowed = (
                 should_answer
                 and trigger != "initiative"
+                and not assistant_reply
                 and not (payload.get("service_reply") or current_messages or digest)
             )
             find_message_link = link_route_allowed and message_requests_permalink(message)
@@ -432,6 +461,7 @@ class DialogueEngine:
                 should_answer
                 and trigger != "initiative"
                 and self.avatars
+                and not assistant_reply
                 and not find_message_link
                 and not (payload.get("service_reply") or current_messages or digest)
             ):
@@ -462,6 +492,7 @@ class DialogueEngine:
                     not avatar
                     and should_answer
                     and trigger != "initiative"
+                    and not assistant_reply
                     and not (payload.get("service_reply") or current_messages or digest)
                 )
                 else None
@@ -509,6 +540,7 @@ class DialogueEngine:
                 and trigger != "initiative"
                 and self.media
                 and not avatar
+                and not assistant_reply
                 and not find_message_link
                 and not (payload.get("service_reply") or current_messages)
             ):
@@ -530,6 +562,7 @@ class DialogueEngine:
                 and settings.photo_enabled
                 and self.photos
                 and not avatar
+                and not assistant_reply
                 and not find_message_link
                 and not current_messages
             ):
@@ -647,6 +680,8 @@ class DialogueEngine:
             )
             context_refs["humans"].extend(digest_refs)
             context_refs["assistants"].extend(digest_parents)
+            if assistant_proof and assistant_proof not in context_refs["assistants"]:
+                context_refs["assistants"].append(assistant_proof)
             incoming = {
                 "message_id": payload["message_id"],
                 "thread_id": thread_id,
@@ -861,6 +896,12 @@ class DialogueEngine:
                     {**json.loads(request["input"]), "research": research_context},
                     ensure_ascii=False,
                 )
+            if assistant_reply:
+                request["instructions"] += group_history.REPLY_POLICY
+                request["input"] = json.dumps(
+                    {**json.loads(request["input"]), "assistant_reply": assistant_reply},
+                    ensure_ascii=False,
+                )
             if avatar_context:
                 request["input"] = json.dumps(
                     {**json.loads(request["input"]), "avatar_profile": avatar_context},
@@ -894,6 +935,7 @@ class DialogueEngine:
                 )[0],
                 "incoming": incoming,
                 "question_text": question_text,
+                **({"assistant_reply": True} if assistant_reply else {}),
                 "sources_requested": show_sources,
                 **(
                     {"message_link_replacements": message_link_replacements}
@@ -1574,10 +1616,13 @@ class DialogueEngine:
                     info = work["snapshot"]["group_history"]
                     entries = json.loads(request["input"])["messages"]
                     digest, by_id = group_history.grounded_digest(result.text, info, entries)
-                    verified: set[int] = set()
-                    if not info["plan"]["attribution"] and digest.points:
-                        verified = await self.audit_group_history(work, digest, info, by_id)
-                    result.text = group_history.render(digest, info, by_id, verified)
+                    verified = (
+                        await self.audit_group_history(work, digest, info, by_id)
+                        if digest.points else set()
+                    )
+                    if verified is None:
+                        raise ValueError("group history audit unavailable")
+                    result.text = group_history.render(digest, info, verified)
                 except ValueError:
                     result.text = ""
                     result.state, result.error = "invalid", "invalid_group_history_answer"
@@ -1680,20 +1725,22 @@ class DialogueEngine:
         digest: group_history.Digest,
         info: dict[str, Any],
         by_id: dict[int, dict[str, Any]],
-    ) -> set[int]:
+    ) -> set[int] | None:
         assert self.adapter is not None
         snapshot = work["snapshot"]
         model = work["request"]["model"]
-        request = group_history.audit_request(model, digest, info, by_id)
+        request = group_history.audit_request(
+            model, digest, info, by_id, work["snapshot"]["question_text"]
+        )
         async with self.store.gate, self.db.transaction() as conn:
             if not await self.request_current(conn, work):
-                return set()
+                return None
             identifier = await group_history.start_audit(
                 conn, work.get("job_id"), work.get("source_job_id"),
                 model, snapshot["settings_version"],
             )
         started = time.monotonic()
-        approved: set[int] = set()
+        approved = None
         interrupted = False
         try:
             result = await group_history.decide(self.adapter, request, group_history.AUDIT)
@@ -1994,6 +2041,8 @@ class DialogueEngine:
                 saved["request"]["instructions"] += FORWARD_POLICY
             if "message_link_replacements" in saved:
                 saved["request"]["instructions"] += message_links.POLICY
+            if saved.get("assistant_reply"):
+                saved["request"]["instructions"] += group_history.REPLY_POLICY
             if saved.get("topic_context"):
                 saved["request"]["instructions"] += TOPIC_CONTEXT_POLICY
             if saved.get("task_state"):
@@ -2003,6 +2052,9 @@ class DialogueEngine:
             if saved.get("current_messages"):
                 message_batches.configure(saved["request"], saved["current_messages"])
             if saved.get("group_history"):
+                saved["group_history"].setdefault(
+                    "question", saved.get("question_text", saved["incoming"]["text"])
+                )
                 group_history.configure(
                     saved["request"], saved["group_history"],
                     json.loads(saved["request"]["input"])["messages"],

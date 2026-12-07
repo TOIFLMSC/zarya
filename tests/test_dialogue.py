@@ -423,6 +423,44 @@ async def test_group_continuation_same_sender_topic_and_bounded(tmp_path):
         assert len(engine.adapter.calls) == 2
 
 
+@pytest.mark.parametrize("thread", [None, 7], ids=["group", "topic"])
+async def test_group_mention_of_another_person_ends_continuation(tmp_path, thread):
+    async with store_at(tmp_path) as store:
+        await store.ingest("999", "zarya_test", [event(1, -100)])
+        await approve(store, "group", "-100")
+        topic = {"message_thread_id": thread} if thread is not None else {}
+        model = FakeModel(ModelResult(text="Короткий ответ."))
+        engine = DialogueEngine(store, model)
+        await store.ingest("999", "zarya_test", [event(2, -100, "Заря, объясни", **topic)])
+        await run_one(engine)
+        async with store.db.transaction() as conn:
+            await conn.execute("UPDATE outbox SET next_attempt=0")
+        await TelegramRuntime(store, transport=FakeTransport()).deliver_one("999")
+        assert await store.db.one("SELECT thread_id FROM active_dialogues") == (thread or 0,)
+
+        other_tag = {"type": "mention", "offset": 0, "length": 9}
+        await store.ingest("999", "zarya_test", [
+            event(3, -100, "@teammate у тебя за 100$?", entities=[other_tag], **topic),
+            event(4, -100, "А что включено?", **topic),
+        ])
+        await drain(engine)
+        assert await store.db.all(
+            "SELECT message_id,trigger,state FROM dialogue_runs WHERE message_id IN (3,4) "
+            "ORDER BY message_id"
+        ) == [(3, "other_addressee", "skipped"), (4, "ambient", "skipped")]
+        assert not await store.db.one("SELECT 1 FROM active_dialogues")
+        assert await store.db.one("SELECT 1 FROM recent_messages WHERE message_id=3")
+        assert len(model.calls) == 1
+
+        await store.ingest("999", "zarya_test", [
+            event(5, -100, "Заря, что имел в виду @teammate?", entities=[
+                {**other_tag, "offset": len("Заря, что имел в виду ")}
+            ], **topic),
+        ])
+        await drain(engine)
+        assert len(model.calls) == 2
+
+
 @pytest.mark.parametrize("stage", ["queued", "running", "ready"])
 async def test_group_reply_survives_other_reply_branches(tmp_path, stage):
     async with store_at(tmp_path) as store:

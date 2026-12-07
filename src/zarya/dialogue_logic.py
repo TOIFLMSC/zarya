@@ -68,16 +68,22 @@ def direct_trigger(message: dict[str, Any], bot_id: str, username: str, name: st
     text = str(message.get("text") or message.get("caption") or "")
     # Telegram entities use UTF-16 offsets, not Python codepoint offsets.
     encoded = text.encode("utf-16-le")
+    leading = len(encoded) - len(text.lstrip().encode("utf-16-le"))
+    other_addressee = False
     for entity in message.get("entities") or message.get("caption_entities") or []:
-        if entity.get("type") == "mention":
+        kind = entity.get("type")
+        if kind == "mention":
             start, end = entity["offset"] * 2, (entity["offset"] + entity["length"]) * 2
-            if (
-                encoded[start:end].decode("utf-16-le", errors="replace").casefold()
-                == ("@" + username).casefold()
-            ):
+            label = encoded[start:end].decode("utf-16-le", errors="replace")
+            if label.casefold() == ("@" + username).casefold():
                 return "mention"
-        if entity.get("type") == "text_mention" and str(entity.get("user", {}).get("id")) == bot_id:
-            return "mention"
+            other_addressee |= start == leading and label.startswith("@") and len(label) > 1
+        elif kind == "text_mention" and (user_id := entity.get("user", {}).get("id")) is not None:
+            if str(user_id) == bot_id:
+                return "mention"
+            other_addressee |= entity.get("offset", -1) * 2 == leading
+    if other_addressee:
+        return "other_addressee"
     if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", text, re.IGNORECASE):
         return "name"
     return "ambient"

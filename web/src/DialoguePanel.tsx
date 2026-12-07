@@ -59,6 +59,7 @@ const triggers: Record<string, string> = {
   reply: "Ответ Заре",
   continuation: "Продолжение разговора",
   ambient: "Общий контекст",
+  other_addressee: "Обращение к другому участнику",
   forwarded: "Пересылка",
   edited: "Правка сообщения",
   bot_or_channel: "Бот или канал",
@@ -713,9 +714,9 @@ export function DialoguePanel({
                       {paid && paidSettings && (
                         <div className="notice">
                           <p>
-                            {detail.snapshot.group_history && !detail.snapshot.group_history.plan.attribution
-                              ? "Будет запрос к OpenAI для сводки. Если модель составит пересказ, " +
-                                "отдельный платный запрос сверит его с исходниками. Расходы по обоим вызовам видны в «Эксплуатации»."
+                            {detail.snapshot.group_history
+                              ? "Будет запрос к OpenAI для сводки. Если модель подберёт пункты или цитаты, " +
+                                "отдельный платный запрос проверит их по исходникам. Расходы по обоим вызовам видны в «Эксплуатации»."
                               : "Будет один новый запрос к OpenAI с отдельным учётом расходов. После ответа " +
                                 "покажем доступный usage и оценку стоимости; при сбое они могут остаться неизвестными."}
                           </p>

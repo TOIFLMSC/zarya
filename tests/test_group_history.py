@@ -23,6 +23,7 @@ class HistoryModel(FakeModel):
             "limit": 350,
             "focus": "",
             "attribution": False,
+            "reply_only": False,
         }
         self.forge_author = False
         self.quote = None
@@ -84,6 +85,92 @@ async def make_ready(store):
 async def answer_group(store, dialogue, research, number):
     await make_ready(store)
     return await answer(dialogue, research, number)
+
+
+@pytest.mark.parametrize("withdraw_reply", [False, True], ids=["proof-current", "proof-withdrawn"])
+async def test_own_reply_uses_verified_answer_and_recipient(tmp_path, withdraw_reply):
+    now = int(time.time())
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = HistoryModel()
+        model.plan.update(use_history=False, period=None, limit=None)
+        dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
+        await store.ingest("999", "zarya_test", [
+            chat_message(2, "Заря, расскажи про тариф", now, sender=53, name="Собеседник"),
+        ])
+        original = await answer_group(store, dialogue, None, 2)
+        await deliver(store, original, 10)
+
+        model.plan.update(reply_only=True)
+        dialogue.research = ResearchEngine(store, model)
+        await store.ingest("999", "zarya_test", [
+            chat_message(11, "А за кого ты тогда ответила?", now, sender=53, name="Собеседник",
+                         reply_to_message={"message_id": 10, "from": {"id": 999, "is_bot": True}}),
+        ])
+        intent_work = await dialogue.claim("999")
+        assert intent_work and intent_work["route"] == "group_history_intent"
+        assert json.loads(intent_work["request"]["input"])["reply"] is not None
+        await dialogue.execute(intent_work)
+        if withdraw_reply:
+            async with store.db.transaction() as conn:
+                await conn.execute(
+                    "DELETE FROM recent_messages WHERE role='assistant' AND message_id=10"
+                )
+            dropped = await dialogue.claim("999")
+            assert dropped and dropped["skip"] and len(model.calls) == 3
+            assert not await store.db.one(
+                "SELECT 1 FROM outbox WHERE json_extract(payload,'$.reply_id')=11"
+            )
+            return
+        result = await answer_group(store, dialogue, None, 11)
+        intent = json.loads(model.calls[-2]["input"])
+        context = json.loads(result["request"]["input"])
+        assert intent["reply"] == context["assistant_reply"]
+        assert context["assistant_reply"]["text"] == "Обычный ответ."
+        assert context["assistant_reply"]["recipient"] == {
+            "name": "Собеседник", "message_id": 2, "text": "Заря, расскажи про тариф",
+        }
+        assert result["snapshot"]["context_refs"]["assistants"]
+        assert not await store.db.one("SELECT 1 FROM research_runs")
+        assert not result["snapshot"].get("group_history")
+
+
+@pytest.mark.parametrize("audit_fails", [False, True], ids=["denied", "unavailable"])
+async def test_attribution_does_not_use_unrelated_verbatim_quote(tmp_path, audit_fails):
+    now = int(time.time())
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = HistoryModel()
+        generate = model.generate
+
+        async def assess(request):
+            result = await generate(request)
+            if audit_fails and request.get("text", {}).get("format", {}).get("name") == (
+                "group_history_audit"
+            ):
+                return ModelResult(state="unknown", error="group_history_audit_timeout")
+            return result
+
+        model.generate = assess
+        model.plan.update(period="recent", limit=1, attribution=True, focus="о подписке")
+        model.quote, model.approved = "На гранатах", []
+        await store.ingest("999", "zarya_test", [
+            chat_message(2, "На гранатах", now, sender=53),
+            chat_message(3, "Заря, кто говорил о подписке в ленте?", now),
+        ])
+        result = await answer_group(
+            store, DialogueEngine(store, model, group_history_offset="+03:00"), None, 3,
+        )
+        (reply,) = await store.db.one(
+            "SELECT json_extract(payload,'$.text') FROM outbox WHERE job_id=?",
+            (result["job_id"],),
+        )
+        assert "На гранатах" not in reply and "По ленте" not in reply
+        assert ("Не получилось сверить" in reply) is audit_fails
+        audit = json.loads(model.calls[-1]["input"])
+        assert audit["question"] == "Заря, кто говорил о подписке в ленте?"
+        assert audit["points"][0]["quote"] == "На гранатах"
+        assert audit["requester_speaker"] is None
 
 
 @pytest.mark.parametrize(("limit", "overflow"), [(500, False), (None, False), (500, True)])
@@ -303,7 +390,7 @@ async def test_names_and_quotes_in_free_text_cannot_replace_original_attribution
         model = HistoryModel()
         model.plan.update(period="recent", limit=2, attribution=attribution, focus="Анна")
         model.prose = prose
-        model.approved = []
+        model.approved = [0] if attribution else []
         model.quote = "Начнём в пятницу." if attribution else None
         dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
         await store.ingest(
@@ -323,20 +410,18 @@ async def test_names_and_quotes_in_free_text_cannot_replace_original_attribution
             "SELECT state,response FROM dialogue_runs WHERE id=?", (result["run_id"],)
         )
         assert "Иван" not in text and "вторник" not in text
-        assert state == "completed" and "Анна — «Начнём в пятницу.»" in text
-        checks = [
+        assert state == "completed"
+        assert ("Анна — «Начнём в пятницу.»" in text) is attribution
+        (audit,) = [
             c
             for c in model.calls
             if c.get("text", {}).get("format", {}).get("name") == "group_history_audit"
         ]
-        if attribution:
-            assert checks == []
-        else:
-            (audit,) = checks
-            assert not audit.get("tools")
-            (point,) = json.loads(audit["input"])["points"]
-            assert point["text"] == prose
-            assert {source["speaker_name"] for source in point["sources"]} == {"Анна"}
+        assert not audit.get("tools")
+        (point,) = json.loads(audit["input"])["points"]
+        assert point["text"] == (None if attribution else prose)
+        assert point["quote"] == model.quote
+        assert {source["speaker_name"] for source in point["sources"]} == {"Анна"}
 
 
 async def test_edit_of_previous_digest_source_stops_claimed_intent_before_model(tmp_path):
