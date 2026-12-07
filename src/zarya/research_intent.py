@@ -157,7 +157,7 @@ def speaker_text(message: dict[str, Any], *, limit: int | None = 4000) -> str:
 
 
 def blocks_external(message: dict[str, Any]) -> bool:
-    return bool(OPT_OUT.search(speaker_text(message)))
+    return bool(OPT_OUT.search(speaker_text(message, limit=None)))
 
 
 def text_factcheck(message: dict[str, Any]) -> bool:
