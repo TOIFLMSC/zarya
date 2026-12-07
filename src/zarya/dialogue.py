@@ -14,6 +14,7 @@ from zarya import (
     message_batches,
     message_links,
     private_forward,
+    reply_research,
     timings,
     verbatim_quote,
 )
@@ -47,6 +48,7 @@ from zarya.openai_adapter import (
 )
 from zarya.photo_logic import PHOTO_WAIT
 from zarya.research_intent import (
+    blocks_external,
     needs_forwarded_text,
     speaker_text,
     text_factcheck,
@@ -56,10 +58,14 @@ from zarya.research_logic import RESEARCH_WAIT, research_answer_text, source_fai
 from zarya.research_plan import answer_mode as research_answer_mode
 from zarya.research_plan import answer_policy as research_answer_policy
 from zarya.response_links import (
+    NEGATIVE as NO_SOURCE_LINKS,
+)
+from zarya.response_links import (
     display_text,
     message_requests_permalink,
     message_requests_sources,
     requested,
+    without_links,
 )
 from zarya.source_material import FORWARD_POLICY, accepted, resolve
 from zarya.source_material import valid as source_valid
@@ -400,6 +406,20 @@ class DialogueEngine:
                     payload["service_text"] = digest_error
                     should_answer = False
             prompts = await self.store.prompts_for(settings_row[0], conn)
+            inherited_research = None
+            if should_answer and not (digest or digest_error or current_messages):
+                reply, proof = assistant_reply, assistant_proof
+                if assistant_reply is None and explicit_reply(message):
+                    reply, proof = await group_history.replied_answer(
+                        conn, bot_id, chat_id, access_version, message
+                    )
+                if proof and settings.research_enabled:
+                    inherited_research = await reply_research.load(
+                        conn, bot_id, chat_id, access_version, proof
+                    )
+                    if inherited_research and reply:
+                        assistant_reply, assistant_proof = reply, proof
+                        assistant_reply["research"] = inherited_research[1]
             behavior_state = None
             if (should_answer or trigger == "ambient") and not (
                 payload.get("service_reply") or current_messages or digest
@@ -963,6 +983,8 @@ class DialogueEngine:
                 request["instructions"] += group_history.REPLY_CONTEXT
                 if reply_only:
                     request["instructions"] += group_history.REPLY_POLICY
+                if inherited_research:
+                    request["instructions"] += reply_research.POLICY
                 request["input"] = json.dumps(
                     {**json.loads(request["input"]), "assistant_reply": assistant_reply},
                     ensure_ascii=False,
@@ -1050,6 +1072,11 @@ class DialogueEngine:
             if research_context:
                 snapshot["research_id"] = research_context["id"]
                 snapshot["research"] = research_context
+            if inherited_research:
+                snapshot["reply_research_ids"], snapshot["reply_evidence"] = inherited_research
+                snapshot["reply_citations_blocked"] = bool(
+                    NO_SOURCE_LINKS.search(speaker_text(message, limit=None))
+                )
             cursor = await conn.execute(
                 "INSERT INTO dialogue_runs(job_id,bot_id,chat_id,thread_id,"
                 "sender_id,message_id,trigger,state,snapshot,created_at) "
@@ -1156,6 +1183,7 @@ class DialogueEngine:
                 "reply_id": reply_id,
                 "snapshot": snapshot,
                 "timings": measured,
+                "allow_reply_lookup": bool(inherited_research and not blocks_external(message)),
                 "skip": not should_answer,
             }
 
@@ -1275,6 +1303,26 @@ class DialogueEngine:
             if allowed and result.state == "completed":
                 if not work.get("batch_answers"):
                     result.text = display_text(result.text, work["snapshot"])
+                    if work["snapshot"].get("reply_evidence"):
+                        if not work["snapshot"].get("research") and (
+                            "message_link_replacements" not in work["snapshot"]
+                        ):
+                            result.text = without_links(result.text)
+                        rendered, cited = reply_research.render(
+                            result.text, work["snapshot"]["reply_evidence"],
+                            allow_links=not work["snapshot"].get("reply_citations_blocked"),
+                        )
+                        if len(rendered.encode("utf-16-le")) // 2 > 8000:
+                            rendered, cited = reply_research.render(
+                                result.text, [], allow_links=False,
+                            )
+                        result.text = rendered
+                        if cited:
+                            await conn.execute(
+                                "UPDATE dialogue_runs SET "
+                                "snapshot=json_set(snapshot,'$.reply_citations_rendered',json(?)) "
+                                "WHERE id=?", (json.dumps(cited), work["run_id"]),
+                            )
                 if not result.text.strip() and (not plan or plan.action == "text"):
                     state, result.error = "invalid", "empty_after_link_filter"
                     allowed = False
@@ -1654,6 +1702,30 @@ class DialogueEngine:
                     )
                     return
             request = work["request"]
+            can_lookup = False
+            if work.get("allow_reply_lookup") and self.research:
+                async with self.store.gate, self.db.transaction() as conn:
+                    settings = await row(conn, "SELECT document FROM settings WHERE id=1", ())
+                    can_lookup = (
+                        Settings.model_validate_json(settings[0]).research_enabled
+                        and await self.request_current(conn, work)
+                    )
+            if can_lookup and self.research:
+                enriched = await reply_research.with_steam_developer(request, self.research.fetcher)
+                if enriched is not request:
+                    request = work["request"] = work["snapshot"]["request"] = enriched
+                    document = json.dumps(enriched, ensure_ascii=False)
+                    async with self.store.gate, self.db.transaction() as conn:
+                        if await self.request_current(conn, work):
+                            await conn.execute(
+                                "UPDATE dialogue_runs SET "
+                                "snapshot=json_set(snapshot,'$.request',json(?)) WHERE id=?",
+                                (document, work["run_id"]),
+                            )
+                            await conn.execute(
+                                "UPDATE model_calls SET request_json=? WHERE run_id=?",
+                                (document, work["run_id"]),
+                            )
             refs = work.get("snapshot", {}).get("photo_refs", [])
             if self.photos and refs:
                 request = await self.photos.attach(request, refs)
@@ -1737,6 +1809,8 @@ class DialogueEngine:
                 and result.state == "completed"
                 and (not work.get("behavior_plan") or work["behavior_plan"].action == "text")
             ):
+                if work["snapshot"].get("reply_evidence") and not research:
+                    result.text = without_links(result.text)
                 result.text = message_links.render(
                     result.text, work["snapshot"]["message_link_replacements"]
                 )
@@ -2015,7 +2089,11 @@ class DialogueEngine:
             raise ValueError("В этой операции нет сохранённого ответа")
         saved = original["snapshot"]
         recorded_text = (
-            display_text(original["response"] or "", saved) if mode == "recorded" else None
+            (
+                original["response"] if saved.get("reply_citations_rendered")
+                else display_text(original["response"] or "", saved)
+            )
+            if mode == "recorded" else None
         )
         if (
             mode == "recorded"
@@ -2034,6 +2112,7 @@ class DialogueEngine:
                 if not await self.memory.valid(conn, original["bot_id"], saved):
                     raise ValueError("Память изменилась; для проверки отправьте новое сообщение")
         if mode == "paid":
+            saved.pop("reply_citations_rendered", None)
             settings = await self.db.settings()
             prompts = await self.store.prompts_for(settings.version)
             if expected_settings_version != settings.version:
@@ -2113,6 +2192,8 @@ class DialogueEngine:
                 saved["request"]["instructions"] += group_history.REPLY_CONTEXT
                 if saved.get("assistant_reply_only", True):
                     saved["request"]["instructions"] += group_history.REPLY_POLICY
+            if saved.get("reply_evidence"):
+                saved["request"]["instructions"] += reply_research.POLICY
             if saved.get("topic_context"):
                 saved["request"]["instructions"] += TOPIC_CONTEXT_POLICY
             if saved.get("task_state"):

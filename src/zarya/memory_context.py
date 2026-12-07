@@ -235,6 +235,12 @@ async def valid_snapshot(
             return await valid_snapshot(conn, bot, snapshot, depth=depth, read=read)
     if depth > 8 or snapshot.get("invalidated"):
         return False
+    if snapshot.get("reply_research_ids"):
+        from zarya.research_logic import valid_run
+
+        for identifier in snapshot["reply_research_ids"]:
+            if not await valid_run(conn, identifier):
+                return False
     if snapshot.get("task_state"):
         from zarya.task_state import validate_snapshot as task_valid
 

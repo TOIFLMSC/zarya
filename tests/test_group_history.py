@@ -13,6 +13,7 @@ from zarya import context_budget
 from zarya.dialogue import DialogueEngine
 from zarya.openai_adapter import ModelResult, TokenCountResult
 from zarya.research import ResearchEngine
+from zarya.research_logic import purge as purge_research
 
 
 class HistoryModel(FakeModel):
@@ -90,6 +91,82 @@ async def make_ready(store):
 async def answer_group(store, dialogue, research, number):
     await make_ready(store)
     return await answer(dialogue, research, number)
+
+
+@pytest.mark.parametrize("question,links,lookup", [
+    ("Кто советует?", True, True),
+    ("Кто советует начать новым персонажем? Без ссылок.", False, True),
+    ("Кто советует? Без интернета.", True, False),
+])
+async def test_research_attribution_in_reply_uses_delivered_faq(tmp_path, question, links, lookup):
+    faq = "https://store.steampowered.com/news/app/2694490/view/698783137904199598"
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = HistoryModel()
+        model.plan.update(use_history=False, period=None, limit=None)
+        model.result = ModelResult(text="Для новой лиги советуют начать новым персонажем.")
+        dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
+        now = int(time.time())
+        await store.ingest("999", "zarya_test", [chat_message(2, "Заря, что с PoE 2?", now)])
+        prior = await answer_group(store, dialogue, None, 2)
+        async with store.db.transaction() as conn:
+            research = await conn.execute(
+                "INSERT INTO research_runs(job_id,bot_id,chat_id,scope,access_version,state,mode,"
+                "question,material,manifest,sources,result,settings_version,model,"
+                "reasoning,created_at) "
+                "SELECT id,'999','-100','group',access_version,'completed','search','','','[]',"
+                "?,?,1,'gpt-6-luna','low',created_at FROM jobs WHERE id=?",
+                (
+                    json.dumps([
+                        {"id": 49, "url": faq, "title": faq, "coverage": "search_source"},
+                        {"id": 50, "url": "https://example.org/unrelated"},
+                    ]),
+                    json.dumps({"claims": [{
+                        "text": "Официальный FAQ рекомендует создать нового персонажа.",
+                        "verdict": "supported", "source_ids": [49],
+                    }]}),
+                    prior["job_id"],
+                ),
+            )
+            await conn.execute(
+                "UPDATE dialogue_runs SET snapshot=json_set(snapshot,'$.research_id',?) WHERE id=?",
+                (research.lastrowid, prior["run_id"]),
+            )
+        await deliver(store, prior, 10)
+        model.plan.update(reply_only=True)
+        model.result = ModelResult(text="Grinding Gear Games советует это в официальном FAQ [R1].")
+        app_url = "https://store.steampowered.com/app/2694490/"
+        fetch = AsyncMock(return_value={
+            "url": app_url + "Path_of_Exile_2/",
+            "text": "Developer: Grinding Gear Games\nPublisher: Grinding Gear Games",
+        })
+        dialogue.research = ResearchEngine(store, model, fetcher=SimpleNamespace(fetch=fetch))
+        await store.ingest("999", "zarya_test", [chat_message(
+            11, question, now, reply_to_message={"message_id": 10, "from": {"id": 999}},
+        )])
+        reply = await answer_group(store, dialogue, None, 11)
+        evidence = json.loads(reply["request"]["input"])["assistant_reply"]["research"]
+        assert [item["url"] for item in evidence] == [faq]
+        request_sent = json.loads(model.calls[-1]["input"])
+        publication = request_sent["assistant_reply"]["research"][0].get("publication_context")
+        if lookup:
+            fetch.assert_awaited_once_with(app_url)
+            assert publication == {"developer": "Grinding Gear Games", "url": app_url}
+        else:
+            fetch.assert_not_awaited()
+            assert publication is None
+        (response,) = await store.db.one(
+            "SELECT response FROM dialogue_runs WHERE id=?", (reply["run_id"],)
+        )
+        assert "Grinding Gear Games" in response and ("[R1]" not in response)
+        assert (faq in response) is links
+        assert await store.db.one("SELECT count(*) FROM research_runs") == (1,)
+        recorded = await dialogue.replay(reply["run_id"], "recorded")
+        assert recorded["response"] == response
+        async with store.db.transaction() as conn:
+            await purge_research(conn, "id=?", (research.lastrowid,))
+        assert (await dialogue.details(reply["run_id"]))["snapshot"]["invalidated"]
+        assert (await dialogue.details(recorded["id"]))["snapshot"]["invalidated"]
 
 
 @pytest.mark.parametrize(
