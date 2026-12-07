@@ -1,6 +1,8 @@
 import json
 import time
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from test_dialogue import FakeModel
@@ -29,12 +31,15 @@ class HistoryModel(FakeModel):
         self.quote = None
         self.prose = "Обсуждали лимиты."
         self.approved = [0]
+        self.scope = {"source": "reply", "evidence": None}
 
     async def generate(self, request):
         self.calls.append(request)
         name = request.get("text", {}).get("format", {}).get("name")
         if name == "group_history_intent":
             return ModelResult(text=json.dumps(self.plan))
+        if name == "group_history_scope":
+            return ModelResult(text=json.dumps(self.scope))
         if name == "group_history_audit":
             return ModelResult(text=json.dumps({"approved": self.approved}))
         if name == "group_history_answer":
@@ -85,6 +90,95 @@ async def make_ready(store):
 async def answer_group(store, dialogue, research, number):
     await make_ready(store)
     return await answer(dialogue, research, number)
+
+
+@pytest.mark.parametrize(
+    ("subject", "source", "evidence", "history", "external"),
+    [
+        ("Могу показать, где в кабинете управляют ключами API.", "reply", None, False, False),
+        (
+            "Могу показать последние реплики участников о настройке API.",
+            "history", "последние реплики участников", True, False,
+        ),
+        ("Могу показать настройки API.", "history", "несуществующие слова", False, False),
+        ("Могу показать настройки API.", "history", "?", False, False),
+        ("Могу показать внешнюю документацию о методе API.", "dialogue", None, False, True),
+        ("Могу показать настройки API.", "dialogue", "лишнее поле", False, False),
+    ],
+    ids=[
+        "own-reply", "accepted-offer-to-read", "invented-evidence", "punctuation-only",
+        "external-dialogue", "inconsistent-dialogue",
+    ],
+)
+async def test_check_history_scope_before_loading_messages(
+    tmp_path, subject, source, evidence, history, external
+):
+    now = int(time.time())
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = HistoryModel()
+        model.result = ModelResult(text=subject)
+        model.plan.update(use_history=False, period=None, limit=None)
+        dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
+        await store.ingest("999", "zarya_test", [
+            chat_message(2, "Заря, расскажи про API", now),
+        ])
+        prior = await answer_group(store, dialogue, None, 2)
+        await deliver(store, prior, 10)
+        fetch = AsyncMock(return_value=(False, None))
+        dialogue.research = SimpleNamespace(prepare=fetch)
+        model.plan.update(use_history=True, focus="API")
+        model.scope = {"source": source, "evidence": evidence}
+        model.result = ModelResult(text="Уточнение по реплаю.")
+        await store.ingest("999", "zarya_test", [
+            chat_message(11, "Покажешь?", now, reply_to_message={
+                "message_id": 10, "from": {"id": 999, "is_bot": True},
+            }),
+        ])
+        result = await answer_group(store, dialogue, None, 11)
+        schemas = [request.get("text", {}).get("format", {}).get("name") for request in model.calls]
+        assert schemas.count("group_history_scope") == 1
+        assert ("group_history_answer" in schemas) is history
+        assert ("group_history_audit" in schemas) is history
+        assert bool(result["snapshot"].get("group_history")) is history
+        assert fetch.await_count == int(external)
+        if not history:
+            body = json.loads(result["request"]["input"])
+            assert body["assistant_reply"]["text"] == subject
+            assert result["snapshot"]["assistant_reply_only"] == (not external)
+            assert subject not in json.dumps(fetch.call_args_list, default=str, ensure_ascii=False)
+
+
+async def test_restart_during_scope_check_does_not_repeat_call_or_read_history(tmp_path):
+    now = int(time.time())
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = HistoryModel()
+        model.plan.update(use_history=False, period=None, limit=None)
+        dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
+        await store.ingest("999", "zarya_test", [chat_message(2, "Заря, разбери API", now)])
+        prior = await answer_group(store, dialogue, None, 2)
+        await deliver(store, prior, 10)
+        model.plan.update(use_history=True, focus="API")
+        await store.ingest("999", "zarya_test", [
+            chat_message(11, "Покажешь?", now, reply_to_message={
+                "message_id": 10, "from": {"id": 999, "is_bot": True},
+            }),
+        ])
+        first = await dialogue.claim("999")
+        assert first and first["route"] == "group_history_intent"
+        await dialogue.execute(first)
+        pending = await dialogue.claim("999")
+        assert pending and pending["route"] == "group_history_scope"
+        await store.recover("999")
+        await dialogue.execute(pending)
+        assert not await dialogue.claim("999")
+        assert await store.db.one(
+            "SELECT state,error_code FROM model_calls WHERE operation='group_history_scope'"
+        ) == ("unknown", "interrupted")
+        assert not await store.db.one(
+            "SELECT 1 FROM outbox WHERE json_extract(payload,'$.reply_id')=11"
+        )
 
 
 @pytest.mark.parametrize("withdraw_reply", [False, True], ids=["proof-current", "proof-withdrawn"])
@@ -270,6 +364,7 @@ async def test_group_summary_reads_chat_before_question_and_inherits_scope(
         assert any(coverage in json.loads(payload)["text"] for (payload,) in delivered)
         await deliver(store, first, 507)
         model.plan.update(follow_up=True, period=None, limit=150, focus="покер")
+        model.scope = {"source": "history", "evidence": "Последние 150"}
         await store.ingest(
             "999",
             "zarya_test",
@@ -313,6 +408,7 @@ async def test_uncounted_followup_to_a_capped_legacy_digest_keeps_its_window(tmp
             )
         await deliver(store, first, 356)
         model.plan.update(follow_up=True, period=None, limit=None, focus="детали")
+        model.scope = {"source": "history", "evidence": "По ленте"}
         reply = {"message_id": 356, "from": {"id": 999, "is_bot": True}}
         await store.ingest(
             "999", "zarya_test",
