@@ -202,6 +202,23 @@ class DialogueEngine:
                 ) == "other_addressee"
             ):
                 trigger = payload["trigger"] = "other_addressee"
+                await conn.execute(
+                    "WITH later AS (SELECT j.id,j.event_id,json_extract(j.payload,'$.trigger') "
+                    "AS trigger FROM jobs j JOIN events e ON e.id=j.event_id "
+                    "WHERE e.bot_id=? AND e.chat_id=? AND j.access_version=? AND j.kind='telegram' "
+                    "AND j.event_id>(SELECT event_id FROM jobs WHERE id=?) "
+                    "AND json_extract(j.payload,'$.sender_id')=? "
+                    "AND COALESCE(json_extract(j.payload,'$.thread_id'),0)=?) "
+                    "UPDATE jobs SET state='cancelled' WHERE state='pending' AND id IN ("
+                    "SELECT id FROM later WHERE trigger='continuation' AND NOT EXISTS ("
+                    "SELECT 1 FROM later next WHERE next.event_id<later.event_id "
+                    "AND next.trigger IN ('name','mention','reply'))) AND NOT EXISTS ("
+                    "SELECT 1 FROM text_batches b WHERE b.job_id=jobs.id)",
+                    (
+                        bot_id, chat_id, access_version, job_id,
+                        payload["sender_id"], payload.get("thread_id") or 0,
+                    ),
+                )
             sender_id = str(message.get("from", {}).get("id", ""))
             thread_id = topic_id(message)
             quote = verbatim_quote.match(

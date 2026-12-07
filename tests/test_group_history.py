@@ -135,6 +135,38 @@ async def test_own_reply_uses_verified_answer_and_recipient(tmp_path, withdraw_r
         assert not result["snapshot"].get("group_history")
 
 
+async def test_reply_to_second_part_keeps_its_text_and_original_recipient(tmp_path):
+    now = int(time.time())
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = HistoryModel()
+        model.plan.update(use_history=False, period=None, limit=None)
+        dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
+        await store.ingest("999", "zarya_test", [
+            chat_message(2, "Заря, расскажи про тариф", now, sender=53, name="Собеседник"),
+        ])
+        original = await answer_group(store, dialogue, None, 2)
+        await deliver(store, original, 10)
+        async with store.db.transaction() as conn:
+            second = await conn.execute(
+                "INSERT INTO outbox(job_id,bot_id,scope,chat_id,state,payload,created_at,"
+                "access_version,part_index) SELECT job_id,bot_id,scope,chat_id,'sending',?,"
+                "created_at,access_version,1 FROM outbox WHERE job_id=? AND part_index=0",
+                (json.dumps({"text": "Вторая часть.", "reply_id": None}), original["job_id"]),
+            )
+        await store.delivery_result(second.lastrowid, "sent", message_id=11)
+        model.plan.update(reply_only=True)
+        await store.ingest("999", "zarya_test", [
+            chat_message(12, "Кому ты это объяснила?", now, sender=53,
+                         reply_to_message={"message_id": 11, "from": {"id": 999, "is_bot": True}}),
+        ])
+        reply = await answer_group(store, dialogue, None, 12)
+        context = json.loads(reply["request"]["input"])["assistant_reply"]
+        assert context["text"] == "Вторая часть."
+        assert context["recipient"]["message_id"] == 2
+        assert context["recipient"]["name"] == "Собеседник"
+
+
 @pytest.mark.parametrize("audit_fails", [False, True], ids=["denied", "unavailable"])
 async def test_attribution_does_not_use_unrelated_verbatim_quote(tmp_path, audit_fails):
     now = int(time.time())

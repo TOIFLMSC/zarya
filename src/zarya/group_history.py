@@ -224,7 +224,11 @@ async def replied_answer(
         return None, None
     saved = await row(
         conn,
-        "SELECT r.id,o.id,o.payload FROM outbox o JOIN dialogue_runs r ON r.job_id=o.job_id "
+        "SELECT r.id,o.id,o.payload,COALESCE(json_extract(o.payload,'$.reply_id'),("
+        "SELECT json_extract(first.payload,'$.reply_id') FROM outbox first "
+        "WHERE first.job_id=o.job_id AND first.part_index=0 AND first.state='sent' "
+        "AND COALESCE(json_type(r.snapshot,'$.current_messages'),'')!='array')) "
+        "FROM outbox o JOIN dialogue_runs r ON r.job_id=o.job_id "
         "WHERE o.bot_id=? AND o.chat_id=? AND o.access_version=? AND o.message_id=? "
         "AND o.state='sent' AND r.thread_id IS ? AND r.mode='live' AND r.state='completed' "
         "AND r.message_id<?",
@@ -236,7 +240,7 @@ async def replied_answer(
             return {"role": "assistant", "available": False, "message_id": mid}, None
         return None, None
     body = json.loads(saved[2])
-    recipient_id = body.get("reply_id")
+    recipient_id = saved[3]
     recipient = await accepted(conn, bot, chat, grant, recipient_id) if recipient_id else None
     sender = (recipient[1].get("from") or {}) if recipient else {}
     return {

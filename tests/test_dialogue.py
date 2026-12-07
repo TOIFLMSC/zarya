@@ -461,6 +461,31 @@ async def test_group_mention_of_another_person_ends_continuation(tmp_path, threa
         assert len(model.calls) == 2
 
 
+async def test_old_queued_continuations_stop_at_addressee_change(tmp_path):
+    async with store_at(tmp_path) as store:
+        await store.ingest("999", "zarya_test", [event(1, -100)])
+        await approve(store, "group", "-100")
+        await store.ingest("999", "zarya_test", [
+            event(2, -100, "@teammate который час?", entities=[
+                {"type": "mention", "offset": 0, "length": 9},
+            ]),
+            event(3, -100, "А там точно?"),
+            event(4, -100, "Заря, что дальше?"),
+        ])
+        async with store.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE jobs SET payload=json_set(payload,'$.trigger','continuation') "
+                "WHERE json_extract(payload,'$.message_id') IN (2,3)"
+            )
+        model = FakeModel(ModelResult(text="Вот что дальше."))
+        await drain(DialogueEngine(store, model))
+        assert [json.loads(call["input"])["current_message"]["message_id"]
+                for call in model.calls] == [4]
+        assert await store.db.one(
+            "SELECT state FROM jobs WHERE json_extract(payload,'$.message_id')=3"
+        ) == ("cancelled",)
+
+
 @pytest.mark.parametrize("stage", ["queued", "running", "ready"])
 async def test_group_reply_survives_other_reply_branches(tmp_path, stage):
     async with store_at(tmp_path) as store:
