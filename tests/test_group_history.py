@@ -224,13 +224,18 @@ async def test_research_attribution_in_reply_uses_delivered_faq(
         assert (await dialogue.details(recorded["id"]))["snapshot"]["invalidated"]
 
 
-def test_scope_for_fresh_research_overrides_previous_attribution():
+@pytest.mark.parametrize(("state", "text", "reply", "attribution"), [
+    ("completed", '{"source":"reply","evidence":null}', True, True),
+    ("completed", '{"source":"dialogue","evidence":null}', False, False),
+    ("completed", '{"source":"dialogue","evidence":"invented"}', True, False),
+    ("unknown", "", True, False),
+])
+def test_scope_verifies_previous_attribution(state, text, reply, attribution):
     previous = {"use_history": True, "follow_up": True, "attribution": True}
-    work = {"scope_plan": previous}
-    result = ModelResult(text='{"source":"dialogue","evidence":null}')
-    final = group_history.checked_scope(work, result)
-    assert not final["reply_only"]
-    assert not final["attribution"]
+    verdict = ModelResult(state=state, text=text)
+    final = group_history.checked_scope({"scope_plan": previous}, verdict)
+    assert final["reply_only"] is reply
+    assert final["attribution"] is attribution
 
 
 @pytest.mark.parametrize(

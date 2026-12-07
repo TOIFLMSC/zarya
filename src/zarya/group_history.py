@@ -420,7 +420,7 @@ def checked_scope(work: dict[str, Any], result: ModelResult) -> dict[str, Any]:
     decision["reply_only"] = source == "reply"
     if source != "history":
         decision["follow_up"] = False
-    if source == "dialogue":
+    if source == "dialogue" or result.state != "completed":
         decision["attribution"] = False
     return decision
 
