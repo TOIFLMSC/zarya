@@ -315,6 +315,7 @@ class DialogueEngine:
             digest_error = None
             assistant_reply = None
             assistant_proof = None
+            reply_only = False
             if (
                 self.group_history_offset is not None
                 and should_answer
@@ -324,12 +325,20 @@ class DialogueEngine:
                 and bool(message.get("text"))
             ):
                 intent = payload.get("group_history_intent")
+                scope_check = bool(
+                    intent and intent.get("use_history") and not intent.get("scope_checked")
+                    and (
+                        intent.get("reply_proof")
+                        or str(explicit_reply(message).get("from", {}).get("id")) == bot_id
+                    )
+                )
                 parent = (
                     await group_history.previous(
                         conn, bot_id, chat_id, access_version, message, trigger,
                         outbox_id=intent.get("previous_outbox") if intent else None,
                     )
-                    if intent is None or intent.get("follow_up") and intent.get("previous_outbox")
+                    if intent is None or scope_check
+                    or intent.get("follow_up") and intent.get("previous_outbox")
                     else None
                 )
                 if intent is None:
@@ -354,6 +363,15 @@ class DialogueEngine:
                 ):
                     await conn.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,))
                     return {"skip": True}
+                if scope_check:
+                    return await group_history.claim(
+                        conn, {"job_id": job_id, "bot_id": bot_id, "chat_id": chat_id,
+                               "access_version": access_version, "refs": intent.get("refs") or [
+                                   {"message_id": payload["message_id"], "event_id": source[0]}
+                               ]},
+                        message, settings.model, settings_row[0], current_messages, parent,
+                        scope_plan=intent,
+                    )
                 if intent.get("use_history"):
                     if intent.get("follow_up") and parent is None:
                         digest_error = (
@@ -372,10 +390,11 @@ class DialogueEngine:
                         )
                         if not digest_entries:
                             digest_error = "В сохранённой ленте за выбранный период нет сообщений."
-                elif intent.get("reply_only"):
+                elif intent.get("reply_only") or assistant_proof:
                     assistant_reply, assistant_proof = await group_history.replied_answer(
                         conn, bot_id, chat_id, access_version, message
                     )
+                    reply_only = bool(assistant_reply and intent.get("reply_only"))
                 if digest_error:
                     payload["service_reply"] = True
                     payload["service_text"] = digest_error
@@ -495,7 +514,7 @@ class DialogueEngine:
             link_route_allowed = (
                 should_answer
                 and trigger != "initiative"
-                and not assistant_reply
+                and not reply_only
                 and not (payload.get("service_reply") or current_messages or digest)
             )
             find_message_link = link_route_allowed and message_requests_permalink(message)
@@ -505,7 +524,7 @@ class DialogueEngine:
                 should_answer
                 and trigger != "initiative"
                 and self.avatars
-                and not assistant_reply
+                and not reply_only
                 and not find_message_link
                 and not (payload.get("service_reply") or current_messages or digest)
             ):
@@ -536,7 +555,7 @@ class DialogueEngine:
                     not avatar
                     and should_answer
                     and trigger != "initiative"
-                    and not assistant_reply
+                    and not reply_only
                     and not (payload.get("service_reply") or current_messages or digest)
                 )
                 else None
@@ -584,7 +603,7 @@ class DialogueEngine:
                 and trigger != "initiative"
                 and self.media
                 and not avatar
-                and not assistant_reply
+                and not reply_only
                 and not find_message_link
                 and not (payload.get("service_reply") or current_messages)
             ):
@@ -606,7 +625,7 @@ class DialogueEngine:
                 and settings.photo_enabled
                 and self.photos
                 and not avatar
-                and not assistant_reply
+                and not reply_only
                 and not find_message_link
                 and not current_messages
             ):
@@ -941,7 +960,9 @@ class DialogueEngine:
                     ensure_ascii=False,
                 )
             if assistant_reply:
-                request["instructions"] += group_history.REPLY_POLICY
+                request["instructions"] += group_history.REPLY_CONTEXT
+                if reply_only:
+                    request["instructions"] += group_history.REPLY_POLICY
                 request["input"] = json.dumps(
                     {**json.loads(request["input"]), "assistant_reply": assistant_reply},
                     ensure_ascii=False,
@@ -979,7 +1000,10 @@ class DialogueEngine:
                 )[0],
                 "incoming": incoming,
                 "question_text": question_text,
-                **({"assistant_reply": True} if assistant_reply else {}),
+                **(
+                    {"assistant_reply": True, "assistant_reply_only": reply_only}
+                    if assistant_reply else {}
+                ),
                 "sources_requested": show_sources,
                 **(
                     {"message_link_replacements": message_link_replacements}
@@ -1552,7 +1576,7 @@ class DialogueEngine:
     async def execute(self, work: dict[str, Any]) -> None:
         if self.adapter is None:
             return
-        if work.get("route") == group_history.INTENT:
+        if work.get("route") in {group_history.INTENT, group_history.SCOPE}:
             await self.execute_group_history_intent(work)
             return
         if work.get("route") == private_forward.KIND:
@@ -1749,7 +1773,7 @@ class DialogueEngine:
                 return
         interrupted = False
         try:
-            result = await group_history.decide(self.adapter, work["request"])
+            result = await group_history.decide(self.adapter, work["request"], work["route"])
         except asyncio.CancelledError:
             interrupted = True
             result = ModelResult(state="unknown", error="interrupted")
@@ -2086,7 +2110,9 @@ class DialogueEngine:
             if "message_link_replacements" in saved:
                 saved["request"]["instructions"] += message_links.POLICY
             if saved.get("assistant_reply"):
-                saved["request"]["instructions"] += group_history.REPLY_POLICY
+                saved["request"]["instructions"] += group_history.REPLY_CONTEXT
+                if saved.get("assistant_reply_only", True):
+                    saved["request"]["instructions"] += group_history.REPLY_POLICY
             if saved.get("topic_context"):
                 saved["request"]["instructions"] += TOPIC_CONTEXT_POLICY
             if saved.get("task_state"):

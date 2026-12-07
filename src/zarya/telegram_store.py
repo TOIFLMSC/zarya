@@ -226,7 +226,8 @@ class TelegramStore:
                 "UPDATE model_calls SET state='unknown',error_code='interrupted' "
                 "WHERE state='started' AND (run_id IN "
                 "(SELECT id FROM dialogue_runs WHERE bot_id=?) "
-                "OR operation IN ('forward_relation','group_history_intent','group_history_audit') "
+                "OR operation IN ('forward_relation','group_history_intent','group_history_scope',"
+                "'group_history_audit') "
                 "AND COALESCE(job_id,request_job_id) IN (SELECT j.id FROM jobs j "
                 "JOIN events e ON e.id=j.event_id WHERE e.bot_id=?))",
                 (bot_id, bot_id),
