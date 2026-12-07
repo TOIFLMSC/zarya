@@ -8,7 +8,7 @@ from typing import Any
 import aiosqlite
 
 from zarya.avatar_logic import AVATAR_WORD, FOLLOWUP
-from zarya.dialogue_logic import explicit_reply, topic_id
+from zarya.dialogue_logic import direct_trigger, explicit_reply, topic_id
 from zarya.models import Settings
 from zarya.research_intent import speaker_text
 from zarya.research_logic import urls, wants_search
@@ -173,16 +173,18 @@ async def forget(conn: aiosqlite.Connection, event: int) -> None:
 
 
 async def freeze(
-    conn: aiosqlite.Connection, job: int, bot: str, chat: str, grant: int
+    conn: aiosqlite.Connection, job: int, bot: str, chat: str, grant: int,
+    *, address: tuple[str, str],
 ) -> list[dict[str, Any]] | None:
     if not await one(conn, "SELECT 1 FROM text_batches WHERE job_id=?", (job,)):
         return None
     await conn.execute("UPDATE text_batches SET sealed=1 WHERE job_id=?", (job,))
-    return await current_members(conn, job, bot, chat, grant)
+    return await current_members(conn, job, bot, chat, grant, address=address)
 
 
 async def current_members(
-    conn: aiosqlite.Connection, job: int, bot: str, chat: str, grant: int
+    conn: aiosqlite.Connection, job: int, bot: str, chat: str, grant: int,
+    *, address: tuple[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     async with conn.execute(
         "SELECT message_id,event_id FROM text_batch_members WHERE job_id=? ORDER BY message_id",
@@ -190,9 +192,18 @@ async def current_members(
     ) as cursor:
         refs = await cursor.fetchall()
     members = []
+    addressed_elsewhere = False
     for mid, event in refs:
         original = await accepted(conn, bot, chat, grant, mid)
         if original and original[0] == event:
+            if address:
+                trigger = direct_trigger(original[1], bot, *address)
+                if trigger == "other_addressee":
+                    addressed_elsewhere = True
+                elif trigger in DIRECT:
+                    addressed_elsewhere = False
+                if addressed_elsewhere:
+                    continue
             members.append({"message_id": mid, "event_id": event, "text": original[1]["text"]})
     return members
 

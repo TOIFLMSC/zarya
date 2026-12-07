@@ -63,20 +63,25 @@ async def test_group_default_and_individual_opt_out(tmp_path):
         assert by_chat["-200"]["message_batches_enabled"] is True
 
 
-async def test_reply_to_another_participant_releases_open_group_series(tmp_path):
+@pytest.mark.parametrize("address", ["reply", "mention"])
+async def test_address_to_another_participant_releases_open_group_series(tmp_path, address):
     async with store_at(tmp_path) as store:
         await pilot(store)
+        switch = (
+            event(3, -100, "Обсидиан отключён", reply_to_message={
+                "message_id": 1, "from": {"id": 77},
+            })
+            if address == "reply"
+            else event(3, -100, "@teammate, Обсидиан отключён", entities=[
+                {"type": "mention", "offset": 0, "length": 9},
+            ])
+        )
         await store.ingest(
             "999",
             "zarya_test",
             [
                 event(2, -100, "Заря, без поиска назови число"),
-                event(
-                    3,
-                    -100,
-                    "Обсидиан отключён",
-                    reply_to_message={"message_id": 1, "from": {"id": 77}},
-                ),
+                switch,
                 event(4, -100, "Вообще не используется"),
             ],
         )
@@ -85,6 +90,31 @@ async def test_reply_to_another_participant_releases_open_group_series(tmp_path)
         await drain(DialogueEngine(store, model))
         assert len(model.calls) == 1
         assert json.loads(model.calls[0]["input"])["current_message"]["message_id"] == 2
+
+
+async def test_edit_to_another_addressee_detaches_later_group_messages(tmp_path):
+    async with store_at(tmp_path) as store:
+        await pilot(store)
+        await store.ingest("999", "zarya_test", [
+            event(2, -100, "Заря, без поиска назови число"),
+            event(3, -100, "А это важно"),
+        ])
+        assert await store.db.all(
+            "SELECT message_id FROM text_batch_members ORDER BY message_id"
+        ) == [(2,), (3,)]
+        edit = event(4, -100, "@teammate, это важно", entities=[
+            {"type": "mention", "offset": 0, "length": 9},
+        ])["message"]
+        edit["message_id"] = 3
+        await store.ingest("999", "zarya_test", [
+            {"update_id": 4, "edited_message": edit},
+            event(5, -100, "Ещё и это возьми"),
+        ])
+        assert await store.db.all("SELECT message_id FROM text_batch_members") == [(2,)]
+        assert await store.db.one(
+            "SELECT json_extract(j.payload,'$.no_continuation') FROM jobs j "
+            "JOIN text_batches b ON b.job_id=j.id"
+        ) == (1,)
 
 
 async def test_edit_detached_from_closed_continuation_does_not_reopen_it(tmp_path):

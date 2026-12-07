@@ -423,6 +423,96 @@ async def test_group_continuation_same_sender_topic_and_bounded(tmp_path):
         assert len(engine.adapter.calls) == 2
 
 
+@pytest.mark.parametrize("thread", [None, 7], ids=["group", "topic"])
+async def test_group_mention_of_another_person_ends_continuation(tmp_path, thread):
+    async with store_at(tmp_path) as store:
+        await store.ingest("999", "zarya_test", [event(1, -100)])
+        await approve(store, "group", "-100")
+        topic = {"message_thread_id": thread} if thread is not None else {}
+        model = FakeModel(ModelResult(text="Короткий ответ."))
+        engine = DialogueEngine(store, model)
+        await store.ingest("999", "zarya_test", [event(2, -100, "Заря, объясни", **topic)])
+        await run_one(engine)
+        async with store.db.transaction() as conn:
+            await conn.execute("UPDATE outbox SET next_attempt=0")
+        await TelegramRuntime(store, transport=FakeTransport()).deliver_one("999")
+        assert await store.db.one("SELECT thread_id FROM active_dialogues") == (thread or 0,)
+
+        other_tag = {"type": "mention", "offset": 0, "length": 9}
+        await store.ingest("999", "zarya_test", [
+            event(3, -100, "@teammate у тебя за 100$?", entities=[other_tag], **topic),
+            event(4, -100, "А что включено?", **topic),
+        ])
+        await drain(engine)
+        assert await store.db.all(
+            "SELECT message_id,trigger,state FROM dialogue_runs WHERE message_id IN (3,4) "
+            "ORDER BY message_id"
+        ) == [(3, "other_addressee", "skipped"), (4, "ambient", "skipped")]
+        assert not await store.db.one("SELECT 1 FROM active_dialogues")
+        assert await store.db.one("SELECT 1 FROM recent_messages WHERE message_id=3")
+        assert len(model.calls) == 1
+
+        await store.ingest("999", "zarya_test", [
+            event(5, -100, "Заря, что имел в виду @teammate?", entities=[
+                {**other_tag, "offset": len("Заря, что имел в виду ")}
+            ], **topic),
+        ])
+        await drain(engine)
+        assert len(model.calls) == 2
+
+
+async def test_old_queued_continuations_stop_at_addressee_change(tmp_path):
+    async with store_at(tmp_path) as store:
+        await store.ingest("999", "zarya_test", [event(1, -100)])
+        await approve(store, "group", "-100")
+        await store.ingest("999", "zarya_test", [
+            event(2, -100, "@teammate который час?", entities=[
+                {"type": "mention", "offset": 0, "length": 9},
+            ]),
+            event(3, -100, "А там точно?"),
+            event(4, -100, "Заря, что дальше?"),
+        ])
+        async with store.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE jobs SET payload=json_set(payload,'$.trigger','continuation') "
+                "WHERE json_extract(payload,'$.message_id') IN (2,3)"
+            )
+        model = FakeModel(ModelResult(text="Вот что дальше."))
+        await drain(DialogueEngine(store, model))
+        assert [json.loads(call["input"])["current_message"]["message_id"]
+                for call in model.calls] == [4]
+        assert await store.db.one(
+            "SELECT state FROM jobs WHERE json_extract(payload,'$.message_id')=3"
+        ) == ("cancelled",)
+
+
+async def test_old_queued_mention_closes_window_before_next_update(tmp_path):
+    async with store_at(tmp_path) as store:
+        await store.ingest("999", "zarya_test", [event(1, -100)])
+        await approve(store, "group", "-100")
+        await store.ingest("999", "zarya_test", [
+            event(2, -100, "@teammate который час?", entities=[
+                {"type": "mention", "offset": 0, "length": 9},
+            ]),
+        ])
+        async with store.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE jobs SET payload=json_set(payload,'$.trigger','continuation') "
+                "WHERE json_extract(payload,'$.message_id')=2"
+            )
+            await conn.execute(
+                "INSERT INTO active_dialogues VALUES ('999','-100',0,'42',?,1)",
+                (time.time() + 80,),
+            )
+        model = FakeModel()
+        engine = DialogueEngine(store, model)
+        await drain(engine)
+        assert not await store.db.one("SELECT 1 FROM active_dialogues")
+        await store.ingest("999", "zarya_test", [event(3, -100, "А за год?")])
+        await drain(engine)
+        assert not model.calls
+
+
 @pytest.mark.parametrize("stage", ["queued", "running", "ready"])
 async def test_group_reply_survives_other_reply_branches(tmp_path, stage):
     async with store_at(tmp_path) as store:
