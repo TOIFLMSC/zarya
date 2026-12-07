@@ -486,6 +486,33 @@ async def test_old_queued_continuations_stop_at_addressee_change(tmp_path):
         ) == ("cancelled",)
 
 
+async def test_old_queued_mention_closes_window_before_next_update(tmp_path):
+    async with store_at(tmp_path) as store:
+        await store.ingest("999", "zarya_test", [event(1, -100)])
+        await approve(store, "group", "-100")
+        await store.ingest("999", "zarya_test", [
+            event(2, -100, "@teammate который час?", entities=[
+                {"type": "mention", "offset": 0, "length": 9},
+            ]),
+        ])
+        async with store.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE jobs SET payload=json_set(payload,'$.trigger','continuation') "
+                "WHERE json_extract(payload,'$.message_id')=2"
+            )
+            await conn.execute(
+                "INSERT INTO active_dialogues VALUES ('999','-100',0,'42',?,1)",
+                (time.time() + 80,),
+            )
+        model = FakeModel()
+        engine = DialogueEngine(store, model)
+        await drain(engine)
+        assert not await store.db.one("SELECT 1 FROM active_dialogues")
+        await store.ingest("999", "zarya_test", [event(3, -100, "А за год?")])
+        await drain(engine)
+        assert not model.calls
+
+
 @pytest.mark.parametrize("stage", ["queued", "running", "ready"])
 async def test_group_reply_survives_other_reply_branches(tmp_path, stage):
     async with store_at(tmp_path) as store:

@@ -202,22 +202,49 @@ class DialogueEngine:
                 ) == "other_addressee"
             ):
                 trigger = payload["trigger"] = "other_addressee"
-                await conn.execute(
+                later = (
                     "WITH later AS (SELECT j.id,j.event_id,json_extract(j.payload,'$.trigger') "
                     "AS trigger FROM jobs j JOIN events e ON e.id=j.event_id "
                     "WHERE e.bot_id=? AND e.chat_id=? AND j.access_version=? AND j.kind='telegram' "
                     "AND j.event_id>(SELECT event_id FROM jobs WHERE id=?) "
                     "AND json_extract(j.payload,'$.sender_id')=? "
                     "AND COALESCE(json_extract(j.payload,'$.thread_id'),0)=?) "
+                )
+                sender, thread = payload["sender_id"], payload.get("thread_id") or 0
+                later_args = (bot_id, chat_id, access_version, job_id, sender, thread)
+                await conn.execute(
+                    later +
                     "UPDATE jobs SET state='cancelled' WHERE state='pending' AND id IN ("
                     "SELECT id FROM later WHERE trigger='continuation' AND NOT EXISTS ("
                     "SELECT 1 FROM later next WHERE next.event_id<later.event_id "
                     "AND next.trigger IN ('name','mention','reply'))) AND NOT EXISTS ("
                     "SELECT 1 FROM text_batches b WHERE b.job_id=jobs.id)",
-                    (
-                        bot_id, chat_id, access_version, job_id,
-                        payload["sender_id"], payload.get("thread_id") or 0,
-                    ),
+                    later_args,
+                )
+                await conn.execute(
+                    later +
+                    "DELETE FROM active_dialogues WHERE bot_id=? AND chat_id=? "
+                    "AND thread_id=? AND sender_id=? AND NOT EXISTS ("
+                    "SELECT 1 FROM later JOIN outbox o ON o.job_id=later.id "
+                    "JOIN dialogue_runs r ON r.job_id=later.id "
+                    "WHERE o.state='sent' AND r.trigger IN ('name','mention','reply') "
+                    "AND NOT COALESCE(json_extract(o.payload,'$.service_notice'),0) "
+                    "AND COALESCE(json_extract(o.payload,'$.action'),'text')='text')",
+                    later_args + (bot_id, chat_id, thread, sender),
+                )
+                # An earlier queued answer must not reopen the closed window if it sends later.
+                await conn.execute(
+                    "UPDATE jobs SET payload=json_set(payload,'$.no_continuation',1) "
+                    "WHERE kind='telegram' AND access_version=? "
+                    "AND event_id<(SELECT event_id FROM jobs WHERE id=?) "
+                    "AND json_extract(payload,'$.sender_id')=? "
+                    "AND COALESCE(json_extract(payload,'$.thread_id'),0)=? "
+                    "AND json_extract(payload,'$.trigger') IN ('name','mention','reply') "
+                    "AND EXISTS (SELECT 1 FROM events e WHERE e.id=jobs.event_id "
+                    "AND e.bot_id=? AND e.chat_id=?) AND (state='pending' OR EXISTS ("
+                    "SELECT 1 FROM outbox o WHERE o.job_id=jobs.id "
+                    "AND o.state IN ('pending','sending')))",
+                    (access_version, job_id, sender, thread, bot_id, chat_id),
                 )
             sender_id = str(message.get("from", {}).get("id", ""))
             thread_id = topic_id(message)
