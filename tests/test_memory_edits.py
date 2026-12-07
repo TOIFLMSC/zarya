@@ -6,6 +6,7 @@ import pytest
 from test_dialogue import FakeModel, drain
 from test_memory import ready
 from test_memory_context import finish_summary
+from test_research import Fetch, ResearchModel
 from test_source_material import answer, deliver
 from test_telegram import event, store_at
 
@@ -13,6 +14,7 @@ from zarya.dialogue import DialogueEngine
 from zarya.memory import MemoryEngine
 from zarya.memory_logic import invalidate
 from zarya.openai_adapter import ModelResult
+from zarya.research import ResearchEngine
 
 RATE = "Ранее было 91.20-92.30 рубля за USDT; свежий курс не подтверждён"
 
@@ -102,6 +104,94 @@ async def test_group_edit_does_not_preserve_a_retired_request_revision(tmp_path)
         assert await s.db.one("SELECT state FROM jobs WHERE id=?", (job_id,)) == ("cancelled",)
         await drain(DialogueEngine(s, FakeModel()))
         assert not await s.db.one("SELECT 1 FROM dialogue_runs WHERE job_id=?", (job_id,))
+
+
+@pytest.mark.parametrize("edit_message", [6, 4, 5], ids=["background", "selected-post", "question"])
+@pytest.mark.parametrize("claimed", [False, True], ids=["after-research", "during-preflight"])
+async def test_edit_before_group_reply_generation_with_completed_research(
+    tmp_path, edit_message, claimed
+):
+    async with store_at(tmp_path) as s:
+        await ready(s)
+        fetch, model = Fetch(), ResearchModel()
+        model.intent = "read"
+        research = ResearchEngine(s, model, fetch)
+        dialogue = DialogueEngine(s, model)
+        dialogue.memory = MemoryEngine(s, model, tmp_path)
+        dialogue.research = research
+        url = "https://github.com/example/synthetic-project"
+        target = event(4, -100, f"Вот проект {url}", forward_origin={"type": "channel"})
+        request = event(5, -100, "Заря, что делает эта штука?", reply_to_message=target["message"])
+        background = event(6, -100, "Фоновая реплика до правки.")
+        other = {"id": 43, "first_name": "Другой участник", "is_bot": False}
+        background["message"]["from"] = other
+        await s.ingest("999", "zarya_test", [target, request, background])
+
+        stale_work = None
+        for _ in range(12):
+            work = await dialogue.claim("999")
+            if work and not work.get("skip"):
+                stale_work = work
+                break
+            pending = await research.claim("999")
+            if pending and not pending.get("skip"):
+                await research.execute(pending)
+                if not claimed and await s.db.one(
+                    "SELECT 1 FROM research_runs WHERE state='completed'"
+                ):
+                    break
+        (job_id,) = await s.db.one("SELECT job_id FROM research_runs WHERE state='completed'")
+        if claimed:
+            assert stale_work and stale_work["reply_id"] == 5 and stale_work["job_id"] == job_id
+        else:
+            assert stale_work is None
+        original = await s.db.one(
+            "SELECT id,state,mode FROM research_runs WHERE job_id=?", (job_id,)
+        )
+        assert original and original[1:] == ("completed", "read")
+
+        revision = edit(7, edit_message, "Текст после правки.")
+        if edit_message == 6:
+            revision["edited_message"]["from"] = other
+        await s.ingest("999", "zarya_test", [revision])
+        if edit_message != 6:
+            if stale_work:
+                await dialogue.execute(stale_work)
+            assert not model.calls
+            assert await s.db.one("SELECT state FROM jobs WHERE id=?", (job_id,)) == ("cancelled",)
+            assert await s.db.one(
+                "SELECT state,manifest FROM research_runs WHERE id=?", (original[0],)
+            ) == ("cancelled", "[]")
+            assert not await s.db.one("SELECT 1 FROM outbox WHERE job_id=?", (job_id,))
+            return
+
+        # Restart recovery must keep the durable retry. This test also lets the old
+        # worker finish after the replacement claimed the same job.
+        revision = edit(8, 6, "Ещё одна фоновая правка.")
+        revision["edited_message"]["from"] = other
+        await s.ingest("999", "zarya_test", [revision])
+        await s.recover("999")
+        retry = await dialogue.claim("999")
+        assert retry and not retry.get("skip") and retry["job_id"] == job_id
+        if stale_work:
+            assert retry["run_id"] != stale_work["run_id"]
+            await dialogue.execute(stale_work)
+            assert not model.calls
+        await dialogue.execute(retry)
+
+        assert len(model.intent_calls) == len(model.calls) == 1
+        assert fetch.calls == [url]
+        assert await s.db.one(
+            "SELECT id,state,mode FROM research_runs WHERE job_id=?", (job_id,)
+        ) == original
+        if stale_work:
+            assert await s.db.all(
+                "SELECT operation,state,request_json IS NULL,cost_usd FROM model_calls "
+                "WHERE run_id=?", (stale_work["run_id"],)
+            ) == [("preflight", "cancelled", 1, 0)]
+        assert await s.db.all(
+            "SELECT json_extract(payload,'$.reply_id') FROM outbox WHERE job_id=?", (job_id,)
+        ) == [(5,)]
 
 
 @pytest.mark.parametrize("retained", [True, False], ids=["edited-source", "unavailable-source"])

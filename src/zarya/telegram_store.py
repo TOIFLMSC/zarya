@@ -14,6 +14,7 @@ from zarya.avatar_logic import purge as purge_avatars
 from zarya.avatar_logic import valid as avatar_valid
 from zarya.configuration import prompts_at
 from zarya.database import ConflictError, Database
+from zarya.dialogue_edit import candidates as reply_retries
 from zarya.dialogue_logic import (
     NEWER_JOB,
     SUPERSEDABLE_JOB,
@@ -541,6 +542,13 @@ class TelegramStore:
                         else None
                     )
                     if edited:
+                        retries = (
+                            await reply_retries(
+                                conn, bot_id, subject, access[1], message["message_id"]
+                            )
+                            if scope == "group"
+                            else []
+                        )
                         await research_revision(conn, bot_id, subject, message["message_id"])
                         await purge_avatars(
                             conn,
@@ -549,6 +557,8 @@ class TelegramStore:
                             "WHERE json_extract(m.value,'$.message_id')=?)",
                             (bot_id, subject, message["message_id"]),
                         )
+                    else:
+                        retries = []
                     await conn.execute(
                         "INSERT INTO research_messages VALUES (?,?,?,?,?) ON "
                         "CONFLICT(bot_id,chat_id,message_id) "
@@ -588,6 +598,7 @@ class TelegramStore:
                         message,
                         edited,
                         settings.memory_enabled,
+                        retries,
                     )
                     service_text = (
                         await memory_command(
