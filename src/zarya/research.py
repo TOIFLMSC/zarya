@@ -32,6 +32,7 @@ from zarya.research_logic import (
     SEARCH_TOOL_LIMIT,
     search_policy,
     urls,
+    valid_run,
     wants_search,
 )
 from zarya.research_news import (
@@ -269,38 +270,7 @@ class ResearchEngine:
         return True, None
 
     async def valid(self, conn: aiosqlite.Connection, research_id: int) -> bool:
-        run = await row(
-            conn,
-            "SELECT bot_id,chat_id,scope,access_version,state,manifest FROM "
-            "research_runs WHERE id=?",
-            (research_id,),
-        )
-        if not run or run[4] == "cancelled":
-            return False
-        access = await row(
-            conn,
-            "SELECT state,version,member_state FROM telegram_access WHERE bot_id=? "
-            "AND scope=? AND subject_id=?",
-            (run[0], run[2], run[1]),
-        )
-        if (
-            not access
-            or access[0] != "approved"
-            or access[1] != run[3]
-            or access[2] in {"left", "kicked", "migrated"}
-        ):
-            return False
-        for item in json.loads(run[5]):
-            current = await row(
-                conn,
-                "SELECT m.event_id,e.payload FROM research_messages m JOIN events e ON "
-                "e.id=m.event_id WHERE m.bot_id=? AND m.chat_id=? AND m.message_id=? "
-                "AND m.access_version=?",
-                (run[0], run[1], item["message_id"], run[3]),
-            )
-            if not current or current[0] != item["event_id"] or current[1] == "{}":
-                return False
-        return True
+        return await valid_run(conn, research_id)
 
     async def current_job(self, conn: aiosqlite.Connection, job: int) -> bool:
         value = await row(

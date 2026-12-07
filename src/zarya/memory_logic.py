@@ -7,6 +7,7 @@ from typing import Any
 
 import aiosqlite
 
+from zarya.dialogue_edit import ReplyRetry, resume
 from zarya.dialogue_logic import topic_id
 from zarya.research_logic import purge as purge_research
 
@@ -82,6 +83,7 @@ async def invalidate(
     shared: bool = False,
     *,
     before_event: int | None = None,
+    retries: list[ReplyRetry] | None = None,
 ) -> None:
     """Conservative scope purge: no old answer, replay or summary can leak a withdrawn fact."""
     from zarya.participant_summaries import purge as purge_summaries
@@ -125,6 +127,8 @@ async def invalidate(
     )
     # IDs originate only from SQLite integer primary keys, never user input.
     preserved_sql = ",".join(str(value) for value in preserved) or "NULL"
+    retries = (retries or []) if local_edit and not shared else []
+    kept_research = [retry.research_id for retry in retries if retry.research_id is not None]
     await conn.execute(
         "UPDATE jobs SET state='cancelled' WHERE state IN ('pending','running') "
         "AND id IN (SELECT job_id FROM dialogue_runs WHERE bot_id=? "
@@ -156,11 +160,11 @@ async def invalidate(
         + (
             " AND id NOT IN (SELECT json_extract(snapshot,'$.research_id') FROM dialogue_runs "
             "WHERE id IN (" + preserved_sql + ") AND json_extract(snapshot,'$.research_id') "
-            "IS NOT NULL)"
-            if preserved
+            "IS NOT NULL UNION SELECT value FROM json_each(?))"
+            if preserved or kept_research
             else ""
         ),
-        args,
+        args + (json.dumps(kept_research),) if preserved or kept_research else args,
     )
     keep_pending = before_event is not None and not shared
     await conn.execute(
@@ -232,6 +236,8 @@ async def invalidate(
     newly_shared = await prune_dependencies(conn, bot, chat)
     if newly_shared and not shared:
         await invalidate(conn, bot, chat, True)
+    elif retries:
+        await resume(conn, retries)
     # Extraction logs contain prior fact/context text too; technical usage is retained.
     await conn.execute(
         "UPDATE model_calls SET request_json=NULL WHERE memory_batch_id IN "
@@ -390,6 +396,7 @@ async def admit(
     message: dict[str, Any],
     edited: bool,
     enabled: bool,
+    retries: list[ReplyRetry] | None = None,
 ) -> None:
     sender = message.get("from", {})
     text = str(message.get("text") or message.get("caption") or "")[:4000]
@@ -408,7 +415,9 @@ async def admit(
             (previous[0],),
         )
         await suppress_sources(conn, bot, chat, [previous[0]])
-        await invalidate(conn, bot, chat, bool(sharing), before_event=previous[1])
+        await invalidate(conn, bot, chat, bool(sharing), before_event=previous[1], retries=retries)
+    elif retries:
+        await resume(conn, retries)
     if (
         not enabled
         or not text

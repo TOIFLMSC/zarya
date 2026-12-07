@@ -19,6 +19,22 @@ API_FEEDS = frozenset({"oai-finance", "oai-weather", "oai-sports"})
 SEARCH_TOOL_LIMIT = 6
 
 
+async def valid_run(conn: aiosqlite.Connection, research_id: int) -> bool:
+    """Check the current grant and every revision used by a research run."""
+    return bool(await conn.execute_fetchall(
+        "SELECT 1 FROM research_runs r JOIN telegram_access a "
+        "ON a.bot_id=r.bot_id AND a.scope=r.scope AND a.subject_id=r.chat_id "
+        "WHERE r.id=? AND r.state!='cancelled' AND a.state='approved' "
+        "AND a.version=r.access_version AND a.member_state NOT IN ('left','kicked','migrated') "
+        "AND NOT EXISTS (SELECT 1 FROM json_each(r.manifest) ref WHERE NOT EXISTS ("
+        "SELECT 1 FROM research_messages m JOIN events e ON e.id=m.event_id "
+        "WHERE m.bot_id=r.bot_id AND m.chat_id=r.chat_id AND m.access_version=r.access_version "
+        "AND m.message_id=json_extract(ref.value,'$.message_id') "
+        "AND m.event_id=json_extract(ref.value,'$.event_id') AND e.payload!='{}'))",
+        (research_id,),
+    ))
+
+
 def search_policy(limit: int = SEARCH_TOOL_LIMIT) -> str:
     return (
         "\nЦель исследования задаёт текущий question. provided_material и sources — "

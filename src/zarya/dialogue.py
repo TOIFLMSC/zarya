@@ -164,6 +164,12 @@ class DialogueEngine:
             ):
                 await conn.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,))
                 return {"skip": True}
+            retry_refs = payload.get("retry_preflight_refs")
+            if retry_refs and not await source_valid(
+                conn, bot_id, chat_id, access_version, retry_refs
+            ):
+                await conn.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,))
+                return {"skip": True}
             settings_row = await row(conn, "SELECT version,document FROM settings WHERE id=1", ())
             settings = Settings.model_validate_json(settings_row[1])
             if payload.get("route") == private_forward.KIND:
@@ -493,6 +499,7 @@ class DialogueEngine:
                         )
                     return {"skip": True}
             payload.pop("post_text_first", None)
+            payload.pop("retry_preflight_refs", None)
             payload["source_message_ids"] = target_ids
             await conn.execute(
                 "UPDATE jobs SET payload=? WHERE id=?", (json.dumps(payload), job_id)
