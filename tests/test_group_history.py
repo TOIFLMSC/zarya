@@ -9,7 +9,7 @@ from test_dialogue import FakeModel
 from test_source_material import answer, deliver
 from test_telegram import approve, event, store_at
 
-from zarya import context_budget
+from zarya import context_budget, reply_research
 from zarya.dialogue import DialogueEngine
 from zarya.openai_adapter import ModelResult, TokenCountResult
 from zarya.research import ResearchEngine
@@ -66,15 +66,15 @@ class HistoryModel(FakeModel):
         return self.result
 
 
-def chat_message(number, text, date, sender=42, *, name="Собеседник", **extra):
-    update = event(number, -100, text, date=date, **extra)
+def chat_message(number, text, date, sender=42, *, name="Собеседник", chat=-100, **extra):
+    update = event(number, chat, text, date=date, **extra)
     update["message"]["from"].update(id=sender, first_name=name)
     return update
 
 
-async def ready(store, *, message_batches=False):
-    await store.ingest("999", "zarya_test", [event(1, -100)])
-    await approve(store, "group", "-100", message_batches=message_batches)
+async def ready(store, *, message_batches=False, chat=-100):
+    await store.ingest("999", "zarya_test", [event(1, chat)])
+    await approve(store, "group", str(chat), message_batches=message_batches)
 
 
 async def make_ready(store):
@@ -93,30 +93,38 @@ async def answer_group(store, dialogue, research, number):
     return await answer(dialogue, research, number)
 
 
-@pytest.mark.parametrize("question,links,lookup", [
-    ("Кто советует?", True, True),
-    ("Кто советует начать новым персонажем? Без ссылок.", False, True),
-    ("Кто советует? Без интернета.", True, False),
+@pytest.mark.parametrize("question,attribution,links,lookup", [
+    ("Кто советует?", True, True, True),
+    ("Кто советует начать новым персонажем? Без ссылок.", True, False, True),
+    ("Кто советует? " + " " * 4000 + "Без интернета.", True, True, False),
+    ("Спасибо!", False, False, False),
+    ("Дай ссылку на твой ответ", False, False, False),
 ])
-async def test_research_attribution_in_reply_uses_delivered_faq(tmp_path, question, links, lookup):
+async def test_research_attribution_in_reply_uses_delivered_faq(
+    tmp_path, question, attribution, links, lookup
+):
     faq = "https://store.steampowered.com/news/app/2694490/view/698783137904199598"
+    chat = -1001234567890
     async with store_at(tmp_path) as store:
-        await ready(store)
+        await ready(store, chat=chat)
         model = HistoryModel()
         model.plan.update(use_history=False, period=None, limit=None)
         model.result = ModelResult(text="Для новой лиги советуют начать новым персонажем.")
         dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
         now = int(time.time())
-        await store.ingest("999", "zarya_test", [chat_message(2, "Заря, что с PoE 2?", now)])
+        await store.ingest(
+            "999", "zarya_test", [chat_message(2, "Заря, что с PoE 2?", now, chat=chat)]
+        )
         prior = await answer_group(store, dialogue, None, 2)
         async with store.db.transaction() as conn:
             research = await conn.execute(
                 "INSERT INTO research_runs(job_id,bot_id,chat_id,scope,access_version,state,mode,"
                 "question,material,manifest,sources,result,settings_version,model,"
                 "reasoning,created_at) "
-                "SELECT id,'999','-100','group',access_version,'completed','search','','','[]',"
+                "SELECT id,'999',?,'group',access_version,'completed','search','','','[]',"
                 "?,?,1,'gpt-6-luna','low',created_at FROM jobs WHERE id=?",
                 (
+                    str(chat),
                     json.dumps([
                         {"id": 49, "url": faq, "title": faq, "coverage": "search_source"},
                         {"id": 50, "url": "https://example.org/unrelated"},
@@ -133,8 +141,15 @@ async def test_research_attribution_in_reply_uses_delivered_faq(tmp_path, questi
                 (research.lastrowid, prior["run_id"]),
             )
         await deliver(store, prior, 10)
-        model.plan.update(reply_only=True)
-        model.result = ModelResult(text="Grinding Gear Games советует это в официальном FAQ [R1].")
+        model.plan.update(reply_only=not attribution, attribution=attribution)
+        permalink = question == "Дай ссылку на твой ответ"
+        if attribution:
+            text = "Grinding Gear Games советует это в официальном FAQ [R1]."
+        elif permalink:
+            text = "Вот сообщение [M1]. Лишний источник [R1]."
+        else:
+            text = "Пожалуйста!"
+        model.result = ModelResult(text=text)
         app_url = "https://store.steampowered.com/app/2694490/"
         fetch = AsyncMock(return_value={
             "url": app_url + "Path_of_Exile_2/",
@@ -142,7 +157,8 @@ async def test_research_attribution_in_reply_uses_delivered_faq(tmp_path, questi
         })
         dialogue.research = ResearchEngine(store, model, fetcher=SimpleNamespace(fetch=fetch))
         await store.ingest("999", "zarya_test", [chat_message(
-            11, question, now, reply_to_message={"message_id": 10, "from": {"id": 999}},
+            11, question, now, chat=chat,
+            reply_to_message={"message_id": 10, "from": {"id": 999}},
         )])
         reply = await answer_group(store, dialogue, None, 11)
         evidence = json.loads(reply["request"]["input"])["assistant_reply"]["research"]
@@ -158,11 +174,44 @@ async def test_research_attribution_in_reply_uses_delivered_faq(tmp_path, questi
         (response,) = await store.db.one(
             "SELECT response FROM dialogue_runs WHERE id=?", (reply["run_id"],)
         )
-        assert "Grinding Gear Games" in response and ("[R1]" not in response)
+        assert "[R1]" not in response
+        assert ("Grinding Gear Games" in response) is attribution
         assert (faq in response) is links
+        if permalink:
+            assert response == "https://t.me/c/1234567890/10"
         assert await store.db.one("SELECT count(*) FROM research_runs") == (1,)
         recorded = await dialogue.replay(reply["run_id"], "recorded")
         assert recorded["response"] == response
+        if question == "Кто советует?":
+            await deliver(store, reply, 12)
+            async with store.db.transaction() as conn:
+                sources = [{"id": n, "url": f"https://example.org/{n}"} for n in range(10)]
+                second = await conn.execute(
+                    "INSERT INTO research_runs(job_id,bot_id,chat_id,scope,access_version,state,"
+                    "mode,question,material,manifest,sources,result,settings_version,model,"
+                    "reasoning,created_at) SELECT id,'999',?,'group',access_version,'completed',"
+                    "'search','','','[]',?,?,1,'gpt-6-luna','low',created_at FROM jobs WHERE id=?",
+                    (str(chat), json.dumps(sources), json.dumps({"claims": [{
+                        "text": "Опровергнутый тезис.", "verdict": "refuted",
+                        "source_ids": list(range(10)),
+                    }]}), reply["job_id"]),
+                )
+                await conn.execute(
+                    "UPDATE dialogue_runs SET snapshot=json_set(snapshot,'$.research_id',?) "
+                    "WHERE id=?", (second.lastrowid, reply["run_id"]),
+                )
+                async with conn.execute(
+                    "SELECT id FROM outbox WHERE job_id=? AND message_id=12", (reply["job_id"],)
+                ) as cursor:
+                    outbox = await cursor.fetchone()
+                assert outbox is not None
+                proof = {"run_id": reply["run_id"], "outbox_id": outbox[0]}
+                joined = await reply_research.load(
+                    conn, "999", str(chat), reply["access_version"], proof,
+                )
+                assert joined and joined[0] == [research.lastrowid, second.lastrowid]
+                assert [s["url"] for s in joined[1]] == [faq, *[s["url"] for s in sources[:9]]]
+                assert joined[1][1]["findings"][0]["verdict"] == "refuted"
         async with store.db.transaction() as conn:
             await purge_research(conn, "id=?", (research.lastrowid,))
         assert (await dialogue.details(reply["run_id"]))["snapshot"]["invalidated"]

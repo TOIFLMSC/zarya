@@ -41,7 +41,7 @@ async def load(
         "e.id IN (SELECT value FROM json_each(r.snapshot,'$.reply_research_ids'))) "
         "WHERE r.id=? AND o.id=? AND o.state='sent' AND r.mode='live' AND r.state='completed' "
         "AND e.bot_id=? AND e.chat_id=? AND e.access_version=? AND e.state='completed' "
-        "ORDER BY e.job_id=r.job_id DESC,e.id",
+        "ORDER BY e.job_id=r.job_id,e.id",
         (proof["run_id"], proof["outbox_id"], bot, chat, grant),
     ) as cursor:
         saved = await cursor.fetchall()

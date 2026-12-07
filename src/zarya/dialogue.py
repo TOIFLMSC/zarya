@@ -322,6 +322,7 @@ class DialogueEngine:
             assistant_reply = None
             assistant_proof = None
             reply_only = False
+            intent = None
             if (
                 self.group_history_offset is not None
                 and should_answer
@@ -420,6 +421,8 @@ class DialogueEngine:
                     if inherited_research and reply:
                         assistant_reply, assistant_proof = reply, proof
                         assistant_reply["research"] = inherited_research[1]
+            reply_attribution = bool(inherited_research and intent and intent.get("attribution"))
+            reply_only = reply_only or reply_attribution
             behavior_state = None
             if (should_answer or trigger == "ambient") and not (
                 payload.get("service_reply") or current_messages or digest
@@ -468,6 +471,7 @@ class DialogueEngine:
                 expected_album_sources=album_sources,
             )
             if digest or digest_error:
+                assert intent is not None
                 material = {
                     "messages": [], "unavailable": False,
                     "manifest": intent.get("refs")
@@ -534,7 +538,6 @@ class DialogueEngine:
             link_route_allowed = (
                 should_answer
                 and trigger != "initiative"
-                and not reply_only
                 and not (payload.get("service_reply") or current_messages or digest)
             )
             find_message_link = link_route_allowed and message_requests_permalink(message)
@@ -983,7 +986,7 @@ class DialogueEngine:
                 request["instructions"] += group_history.REPLY_CONTEXT
                 if reply_only:
                     request["instructions"] += group_history.REPLY_POLICY
-                if inherited_research:
+                if inherited_research and not find_message_link:
                     request["instructions"] += reply_research.POLICY
                 request["input"] = json.dumps(
                     {**json.loads(request["input"]), "assistant_reply": assistant_reply},
@@ -1183,7 +1186,9 @@ class DialogueEngine:
                 "reply_id": reply_id,
                 "snapshot": snapshot,
                 "timings": measured,
-                "allow_reply_lookup": bool(inherited_research and not blocks_external(message)),
+                "allow_reply_lookup": bool(
+                    reply_attribution and not find_message_link and not blocks_external(message)
+                ),
                 "skip": not should_answer,
             }
 
@@ -1310,7 +1315,10 @@ class DialogueEngine:
                             result.text = without_links(result.text)
                         rendered, cited = reply_research.render(
                             result.text, work["snapshot"]["reply_evidence"],
-                            allow_links=not work["snapshot"].get("reply_citations_blocked"),
+                            allow_links=(
+                                not work["snapshot"].get("reply_citations_blocked")
+                                and "message_link_replacements" not in work["snapshot"]
+                            ),
                         )
                         if len(rendered.encode("utf-16-le")) // 2 > 8000:
                             rendered, cited = reply_research.render(
@@ -2192,7 +2200,7 @@ class DialogueEngine:
                 saved["request"]["instructions"] += group_history.REPLY_CONTEXT
                 if saved.get("assistant_reply_only", True):
                     saved["request"]["instructions"] += group_history.REPLY_POLICY
-            if saved.get("reply_evidence"):
+            if saved.get("reply_evidence") and "message_link_replacements" not in saved:
                 saved["request"]["instructions"] += reply_research.POLICY
             if saved.get("topic_context"):
                 saved["request"]["instructions"] += TOPIC_CONTEXT_POLICY
