@@ -1817,8 +1817,8 @@ class DialogueEngine:
                 and result.state == "completed"
                 and (not work.get("behavior_plan") or work["behavior_plan"].action == "text")
             ):
-                if work["snapshot"].get("reply_evidence") and not research:
-                    result.text = without_links(result.text)
+                if work["snapshot"].get("reply_evidence"):
+                    result.text, _ = reply_research.render(result.text, [], allow_links=False)
                 result.text = message_links.render(
                     result.text, work["snapshot"]["message_link_replacements"]
                 )

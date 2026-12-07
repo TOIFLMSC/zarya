@@ -9,7 +9,7 @@ from test_dialogue import FakeModel
 from test_source_material import answer, deliver
 from test_telegram import approve, event, store_at
 
-from zarya import context_budget, reply_research
+from zarya import context_budget, group_history, message_links, reply_research
 from zarya.dialogue import DialogueEngine
 from zarya.openai_adapter import ModelResult, TokenCountResult
 from zarya.research import ResearchEngine
@@ -99,6 +99,7 @@ async def answer_group(store, dialogue, research, number):
     ("Кто советует? " + " " * 4000 + "Без интернета.", True, True, False),
     ("Спасибо!", False, False, False),
     ("Дай ссылку на твой ответ", False, False, False),
+    ("Скинь ссылку на твой ответ", False, False, False),
 ])
 async def test_research_attribution_in_reply_uses_delivered_faq(
     tmp_path, question, attribution, links, lookup
@@ -143,10 +144,13 @@ async def test_research_attribution_in_reply_uses_delivered_faq(
         await deliver(store, prior, 10)
         model.plan.update(reply_only=not attribution, attribution=attribution)
         permalink = question == "Дай ссылку на твой ответ"
+        wrong_marker = question == "Скинь ссылку на твой ответ"
         if attribution:
             text = "Grinding Gear Games советует это в официальном FAQ [R1]."
         elif permalink:
             text = "Вот сообщение [M1]. Лишний источник [R1]."
+        elif wrong_marker:
+            text = "[R1]"
         else:
             text = "Пожалуйста!"
         model.result = ModelResult(text=text)
@@ -179,6 +183,8 @@ async def test_research_attribution_in_reply_uses_delivered_faq(
         assert (faq in response) is links
         if permalink:
             assert response == "https://t.me/c/1234567890/10"
+        if wrong_marker:
+            assert response == message_links.FALLBACK
         assert await store.db.one("SELECT count(*) FROM research_runs") == (1,)
         recorded = await dialogue.replay(reply["run_id"], "recorded")
         assert recorded["response"] == response
@@ -216,6 +222,15 @@ async def test_research_attribution_in_reply_uses_delivered_faq(
             await purge_research(conn, "id=?", (research.lastrowid,))
         assert (await dialogue.details(reply["run_id"]))["snapshot"]["invalidated"]
         assert (await dialogue.details(recorded["id"]))["snapshot"]["invalidated"]
+
+
+def test_scope_for_fresh_research_overrides_previous_attribution():
+    previous = {"use_history": True, "follow_up": True, "attribution": True}
+    work = {"scope_plan": previous}
+    result = ModelResult(text='{"source":"dialogue","evidence":null}')
+    final = group_history.checked_scope(work, result)
+    assert not final["reply_only"]
+    assert not final["attribution"]
 
 
 @pytest.mark.parametrize(
