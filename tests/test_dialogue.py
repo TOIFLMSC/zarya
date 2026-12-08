@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+from contextlib import asynccontextmanager
 
 import httpx
 import pytest
@@ -757,9 +758,19 @@ async def test_api_replay_auth_csrf_bot_scope_and_error_sanitized(tmp_path):
     assert model.closed
 
 
-async def test_real_adapter_request_contract_offline():
+@pytest.mark.parametrize(("tools", "deadline"), [
+    ([], 65),
+    ([{"type": "web_search", "search_context_size": "medium"}], 120),
+])
+async def test_real_adapter_request_contract_offline(monkeypatch, tools, deadline):
     adapter = OpenAIAdapter("test-local-key")
     captured = []
+    deadlines = []
+
+    @asynccontextmanager
+    async def timeout(seconds):
+        deadlines.append(seconds)
+        yield
 
     class Response:
         status = "completed"
@@ -776,17 +787,28 @@ async def test_real_adapter_request_contract_offline():
 
     adapter.client.responses.create = create
     try:
-        result = await adapter.generate(
-            {
-                "model": "gpt-6.1-sol",
-                "store": False,
-                "reasoning": {"effort": "low"},
-                "input": "Привет",
-                "max_output_tokens": 2500,
-            }
-        )
+        request = {
+            "model": "gpt-6.1-sol",
+            "store": False,
+            "reasoning": {"effort": "low"},
+            "input": "Привет",
+            "max_output_tokens": 2500,
+        }
+        if tools:
+            request["tools"] = tools
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "timeout", timeout)
+            result = await adapter.generate(request)
         assert adapter.client.max_retries == 0 and result.text == "Ответ"
         assert captured[0]["store"] is False
+        assert deadlines == [deadline]
+        assert "timeout" not in request
+        assert adapter.client.timeout == 60
+        if tools:
+            assert captured[0]["timeout"].read == 120
+            assert captured[0]["timeout"].connect == 60
+        else:
+            assert "timeout" not in captured[0]
     finally:
         await adapter.close()
 

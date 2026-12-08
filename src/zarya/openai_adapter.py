@@ -5,7 +5,10 @@ import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from openai import APIConnectionError, APIStatusError, AsyncOpenAI
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI, Timeout
+
+HTTP_TIMEOUT = 60.0
+WEB_SEARCH_TIMEOUT = 120.0
 
 RATES = {
     "gpt-6-luna": (0.10, 0.01, 0.125, 0.50),
@@ -123,7 +126,7 @@ def estimate_cost(result: ModelResult, requested_model: str) -> float | None:
 
 class OpenAIAdapter:
     def __init__(self, key: str):
-        self.client = AsyncOpenAI(api_key=key, max_retries=0, timeout=60.0)
+        self.client = AsyncOpenAI(api_key=key, max_retries=0, timeout=HTTP_TIMEOUT)
 
     async def transcribe(self, model: str, audio: bytes) -> ModelResult:
         try:
@@ -157,8 +160,13 @@ class OpenAIAdapter:
             return ModelResult(state="unknown", error="connection_uncertain")
 
     async def generate(self, request: dict[str, Any]) -> ModelResult:
+        web_search = any(tool.get("type") == "web_search" for tool in request.get("tools", ()))
+        deadline = 65.0
+        if web_search:
+            deadline = WEB_SEARCH_TIMEOUT
+            request = {**request, "timeout": Timeout(HTTP_TIMEOUT, read=WEB_SEARCH_TIMEOUT)}
         try:
-            async with asyncio.timeout(65):
+            async with asyncio.timeout(deadline):
                 response = await self.client.responses.create(**request)
             completed = (
                 response.status == "completed"
