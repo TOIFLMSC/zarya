@@ -220,8 +220,8 @@ async def test_private_comment_waits_for_forward_delivered_in_a_later_poll(
         assert rows == ([(3,)] if relation == "together" else [(3,), (4,)])
 
 
-@pytest.mark.parametrize("first_started", [False, True])
-async def test_two_private_pairs_answer_their_own_comments(tmp_path, first_started):
+@pytest.mark.parametrize("first_stage", ["queued", "generating", "edited_twice"])
+async def test_two_private_pairs_answer_their_own_comments(tmp_path, first_stage):
     async with store_at(tmp_path) as store:
         await private_ready(store)
         model = ForwardRelationModel("together")
@@ -232,10 +232,18 @@ async def test_two_private_pairs_answer_their_own_comments(tmp_path, first_start
             event(3, text=BODY, date=sent, forward_origin={"type": "channel"}),
         ])
         await choose_forward_relation(dialogue)
-        work = await dialogue.claim("999") if first_started else None
+        first_question = "Кратко?"
+        if first_stage == "edited_twice":
+            for update_id, text in [(4, "Кратко, пожалуйста?"), (5, "В двух словах?")]:
+                revised = event(update_id, message_id=2, text=text, date=sent)["message"]
+                await store.ingest("999", "zarya_test", [
+                    {"update_id": update_id, "edited_message": revised},
+                ])
+                first_question = text
+        work = await dialogue.claim("999") if first_stage == "generating" else None
         await store.ingest("999", "zarya_test", [
-            event(4, text="О чём этот пост?", date=sent),
-            event(5, text="Состав орбитальной станции.", date=sent,
+            event(6, message_id=4, text="О чём этот пост?", date=sent),
+            event(7, message_id=5, text="Состав орбитальной станции.", date=sent,
                   forward_origin={"type": "channel"}),
         ])
         if work:
@@ -245,7 +253,7 @@ async def test_two_private_pairs_answer_their_own_comments(tmp_path, first_start
         assert [
             (r["current_message"]["text"], r["selected_material"]["messages"][0]["message_id"])
             for r in requests
-        ] == [("Кратко?", 3), ("О чём этот пост?", 5)]
+        ] == [(first_question, 3), ("О чём этот пост?", 5)]
         assert await store.db.all(
             "SELECT json_extract(payload,'$.reply_id') FROM outbox ORDER BY id"
         ) == [(2,), (4,)]

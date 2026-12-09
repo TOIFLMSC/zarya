@@ -12,7 +12,8 @@ from zarya.telegram_content import content_text, forwarded
 # target even when Telegram supplies no forum topic to separate reply branches.
 SUPERSEDABLE_JOB = (
     "NOT COALESCE(json_extract(j.payload,'$.scope')='private' "
-    "AND json_extract(j.payload,'$.post_question') IS NOT NULL,0) AND "
+    "AND (json_extract(j.payload,'$.post_question') IS NOT NULL "
+    "OR json_extract(j.payload,'$.keep_addressed')),0) AND "
     "NOT COALESCE(json_extract(j.payload,'$.scope')='group' "
     "AND json_extract(j.payload,'$.trigger')='reply' "
     "AND json_extract(j.payload,'$.thread_id') IS NULL "

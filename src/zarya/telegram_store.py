@@ -158,6 +158,10 @@ async def pending_edit(
         binding["post_wait_until"] = payload["post_wait_until"]
     if binding.get("post_source"):
         binding["post_rebound"] = True
+        if payload["scope"] == "private" and (
+            payload.get("post_question") or payload.get("keep_addressed")
+        ):
+            binding["keep_addressed"] = True
         if payload.get("post_members"):
             binding["post_members"] = payload["post_members"]
         if payload.get("forward_album_sources"):
