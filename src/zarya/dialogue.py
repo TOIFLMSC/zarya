@@ -6,7 +6,7 @@ import random
 import time
 from datetime import datetime
 from time import perf_counter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 
 from zarya import (
     behavior,
@@ -64,6 +64,7 @@ from zarya.response_links import (
 )
 from zarya.response_links import (
     display_text,
+    domain_name_entities,
     message_requests_permalink,
     message_requests_sources,
     requested,
@@ -133,7 +134,7 @@ class DialogueEngine:
     def status(self) -> dict[str, Any]:
         return {
             "configured": self.adapter is not None,
-            "models": ["gpt-6-luna", "gpt-6.1-sol"],
+            "models": list(get_args(Settings.model_fields["model"].annotation)),
             "reasoning_levels": ["low", "medium", "high"],
             "max_concurrency": 2,
         }
@@ -1476,7 +1477,11 @@ class DialogueEngine:
                                 delivery_chunks(result.text, work["snapshot"])
                             )
                         ]
+                    external_links_requested = requested(work["snapshot"]) and (
+                        "message_link_replacements" not in work["snapshot"]
+                    )
                     for index, (reply_to, covers, part) in enumerate(pieces):
+                        entities = [] if external_links_requested else domain_name_entities(part)
                         await conn.execute(
                             "INSERT INTO outbox(job_id,bot_id,scope,chat_id,state,"
                             "payload,created_at,access_version,part_index,next_attempt) "
@@ -1492,6 +1497,7 @@ class DialogueEngine:
                                         "thread_id": work["thread_id"],
                                         "reply_id": reply_to,
                                         **({"covers": covers} if covers else {}),
+                                        **({"entities": entities} if entities else {}),
                                     },
                                     ensure_ascii=False,
                                 ),

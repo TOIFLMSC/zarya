@@ -340,8 +340,12 @@ function Panel({ session, onExit }: { session: Session; onExit: () => void }) {
       keys.some((key) => draft[key] !== snapshot.settings[key]),
     );
   }
-  const modelName = (model: string) =>
-    model === "gpt-6-luna" ? "GPT-6 Luna" : "GPT-6.1 Sol";
+  const modelName = (model: Settings["model"]) =>
+    ({
+      "gpt-6-luna": "GPT-6 Luna",
+      "gpt-6.1-sol": "GPT-6.1 Sol",
+      "gpt-6.2-sol": "GPT-6.2 Sol",
+    })[model];
   const effortName = (effort: string) =>
     ({ low: "низкая", medium: "средняя", high: "высокая" })[effort] ?? effort;
   return (
@@ -742,12 +746,19 @@ function Panel({ session, onExit }: { session: Session; onExit: () => void }) {
                         Модель
                         <select
                           value={draft.model}
-                          onChange={(e) =>
-                            change("model", e.target.value as Settings["model"])
-                          }
+                          onChange={(e) => {
+                            const model = e.target.value as Settings["model"];
+                            setDraft({
+                              ...draft,
+                              model,
+                              reasoning: model === "gpt-6.2-sol" ? "low" : draft.reasoning,
+                            });
+                            setSaveMessage("");
+                          }}
                         >
                           <option value="gpt-6-luna">GPT-6 Luna</option>
                           <option value="gpt-6.1-sol">GPT-6.1 Sol</option>
+                          <option value="gpt-6.2-sol">GPT-6.2 Sol</option>
                         </select>
                       </label>
                       <label>
