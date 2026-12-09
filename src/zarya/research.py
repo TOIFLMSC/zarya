@@ -62,8 +62,7 @@ from zarya.research_plan import (
     reply_search_question,
     source_lookup,
 )
-from zarya.research_quote import CONFIRM as QUOTE_CONFIRM
-from zarya.research_quote import resolve_market_question, resolve_quote
+from zarya.research_quote import needs_market_context, resolve_market_question, resolve_quote
 from zarya.source_material import resolve
 from zarya.telegram_store import TelegramStore, row, stamp
 from zarya.x_post import (
@@ -296,7 +295,9 @@ class ResearchEngine:
             speaker_links or forwarded or text_only or news or quote or market_question
             or reply_with_attachment
         ):
-            if local_task(speaker_question) or QUOTE_CONFIRM.fullmatch(speaker_question):
+            if local_task(speaker_question, contextual_followup=True) or needs_market_context(
+                speaker_question,
+            ):
                 return False, None
             mode = "reply_decide"
             question = speaker_question

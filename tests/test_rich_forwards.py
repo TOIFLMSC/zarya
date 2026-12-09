@@ -704,7 +704,7 @@ async def test_selected_post_can_open_a_link_from_its_contents(tmp_path, deliver
     "operation", [
         "reuse", "refresh", "search", "search_injection", "offline", "expired",
         "expired_during_fetch", "expired_after_refresh", "expired_after_search", "own_photo",
-        "study", "source",
+        "study", "source", "short_pricing",
     ],
 )
 async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path, operation):
@@ -763,12 +763,15 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
                 if choice == "expired":
                     async with store.db.transaction() as conn:
                         await purge(conn, "id=?", (first["snapshot"]["research_id"],))
-                search = choice in {"search", "expired_during_fetch", "expired_after_search"}
+                search = choice in {
+                    "search", "expired_during_fetch", "expired_after_search", "short_pricing",
+                }
+                focus = "pricing" if choice == "short_pricing" else "channels"
                 refresh = choice in {"refresh", "expired", "expired_during_fetch",
                                      "expired_after_refresh", "own_photo"}
                 decision = {
                     "mode": "search" if search else "read" if refresh else "reuse",
-                    "search_focus": "channels" if search else None,
+                    "search_focus": focus if search else None,
                     "search_source_id": target["id"] if search else None,
                     "link_id": target["id"] if refresh else None,
                 }
@@ -811,6 +814,7 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
             "refresh": "Открой сайт ещё раз и скажи, что она делает.",
             "search": "А какие каналы поддерживает сейчас? Проверь.",
             "search_injection": "А что говорят в независимых источниках?",
+            "short_pricing": "А тарифы?",
             **standalone,
             "expired_after_refresh": "Открой сайт ещё раз.",
             "expired_after_search": "А какие каналы поддерживает сейчас? Проверь.",
@@ -885,6 +889,12 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
             assert not choose.retained
             return
         assert fetch.calls == ([project] if operation == "refresh" else [])
+        if operation == "short_pricing":
+            (search,) = choose.calls
+            (retained,) = choose.retained
+            assert any(s["url"] == project for s in retained)
+            assert "цены и условия оплаты" in json.loads(search["input"])["question"]
+            return
         if operation != "offline":
             (provided,) = choose.retained
             assert any(s["excerpt"] == excerpt and s["coverage"] == "metadata_only"
