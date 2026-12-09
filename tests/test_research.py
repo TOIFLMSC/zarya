@@ -14,7 +14,7 @@ from zarya.dialogue import DialogueEngine
 from zarya.dialogue_logic import delivery_chunks
 from zarya.memory import MemoryEngine
 from zarya.openai_adapter import ModelResult
-from zarya.research import ResearchEngine
+from zarya.research import ResearchEngine, linked_pages
 from zarya.research_fetch import (
     PublicResolver,
     SafeFetcher,
@@ -101,6 +101,54 @@ class ResearchModel(FakeModel):
         return ModelResult(text="Тезис подтверждается [S1]")
 
 
+async def test_initial_sources_are_fetched_concurrently_in_input_order(tmp_path):
+    first = "https://example.org/first"
+    second = "https://example.net/second"
+    release_first = asyncio.Event()
+    finished_second = asyncio.Event()
+
+    class ParallelFetch(Fetch):
+        async def fetch(self, url):
+            if url == first:
+                await release_first.wait()
+            source = await super().fetch(url)
+            if url == second:
+                finished_second.set()
+            return source
+
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        fetch = ParallelFetch()
+        research = ResearchEngine(store, None, fetch)
+        dialogue = DialogueEngine(store, FakeModel())
+        dialogue.research = research
+        await store.ingest("999", "zarya_test", [event(2, text=f"{first}\n{second}")])
+        assert await dialogue.claim("999") == {"skip": True}
+        lookup = await research.claim("999")
+        assert lookup
+        async with asyncio.TaskGroup() as task_group:
+            task_group.create_task(research.execute(lookup))
+            try:
+                await asyncio.wait_for(finished_second.wait(), timeout=2)
+            finally:
+                release_first.set()
+        async with store.db.transaction() as conn:
+            outcome = await research.context(conn, lookup["id"])
+        assert fetch.calls == [second, first]
+        assert [(s["id"], s["requested_url"]) for s in outcome["sources"]] == [
+            (1, first), (2, second),
+        ]
+
+
+def test_link_candidates_accept_visible_www_without_parsing_emails_or_private_hosts():
+    assert linked_pages(
+        "Сайт www.example.org/product. Почта dev@www.example.org, "
+        "dev@team.www.example.org и dev@team-www.example.org. "
+        "Локальный URL https://127.0.0.1/product. "
+        "Приватный URL https://example.com/download?access=private."
+    ) == ["https://www.example.org/product"]
+
+
 @pytest.mark.parametrize("mode", ["read", "search", "invalid"])
 async def test_post_decision_controls_search_and_skips_telegram_navigation(tmp_path, mode):
     from test_source_material import answer
@@ -162,6 +210,65 @@ async def test_post_decision_controls_search_and_skips_telegram_navigation(tmp_p
             assert not model.calls
             assert evidence["mode"] == "read"
             assert evidence["state"] == ("completed" if mode == "read" else "invalid")
+
+
+async def test_restart_during_link_read_preserves_the_completed_intent(tmp_path):
+    from test_source_material import answer
+
+    x_url = "https://x.com/i/status/213060000000000001"
+    video = "https://www.youtube.com/watch?v=abcdefghijk"
+    target = "https://example.net/agent-inbox"
+    entered = asyncio.Event()
+
+    class InterruptedRead(Fetch):
+        async def fetch(self, url):
+            source = await super().fetch(url)
+            if url == x_url:
+                return {**source, "coverage": "x_post_text", "text": f"Agent Inbox: {target}"}
+            if url == video:
+                return {**source, "coverage": "unavailable", "error": "timeout"}
+            if self.calls.count(target) == 1:
+                entered.set()
+                await asyncio.Event().wait()
+            return source
+
+    class SelectLink(ResearchModel):
+        async def generate(self, request):
+            self.calls.append(request)
+            return ModelResult(text='{"mode":"read","public_question":"","link_id":1}')
+
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        post = event(2, text=f"{x_url}\n{video}", forward_origin={"type": "channel"})
+        await store.ingest("999", "zarya_test", [post])
+        fetch, model = InterruptedRead(), SelectLink()
+        dialogue = DialogueEngine(store, FakeModel())
+        dialogue.research = research = ResearchEngine(store, None, fetch)
+        await answer(dialogue, research, 2)
+        fetch.calls.clear()
+        research.adapter = model
+        await store.ingest("999", "zarya_test", [
+            event(3, text="Заря, что за проект?", reply_to_message=post["message"]),
+        ])
+        assert await dialogue.claim("999") == {"skip": True}
+        work = await research.claim("999")
+        assert work
+        task = asyncio.create_task(research.execute(work))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await research.recover("999")
+        recovered = await research.claim("999")
+        assert recovered and recovered["mode"] == "read"
+        await research.execute(recovered)
+        assert fetch.calls == [x_url, video, target, target]
+        assert len(model.calls) == 1
+        assert await store.db.one(
+            "SELECT state FROM research_runs WHERE id=?", (work["id"],),
+        ) == ("completed",)
 
 
 def test_telegram_deep_links_keep_post_identity_and_skip_navigation():
@@ -784,6 +891,7 @@ async def test_actual_model_and_tariff_are_recorded(tmp_path):
         "telegram_post_redirect",
         "compressed",
         "oversize",
+        "oversize_with_description",
         "video",
         "closed",
     ],
@@ -802,6 +910,13 @@ async def test_fetch_redirect_size_compression_and_video_coverage(monkeypatch, s
             pass
 
         async def iter_chunked(self, size):
+            if scenario == "oversize_with_description":
+                document = (
+                    b'<title>Agent Inbox</title><meta name="description" '
+                    b'content="An inbox and phone number for agents."><script>'
+                )
+                yield document + b"a" * 1_000_001
+                return
             if scenario == "telegram_post_redirect":
                 yield (
                     b'<div class="tgme_widget_message" data-post="examplefeed/41">'
@@ -861,5 +976,9 @@ async def test_fetch_redirect_size_compression_and_video_coverage(monkeypatch, s
         assert result["error"] == "no_readable_text"
     if scenario == "video":
         assert result["coverage"] == "metadata_only" and "Not a transcript" not in result["text"]
+    elif scenario == "oversize_with_description":
+        assert result["coverage"] == "metadata_only"
+        assert result["error"] is None
+        assert result["text"] == "An inbox and phone number for agents."
     else:
         assert result["coverage"] == "unavailable" and result["text"] == ""

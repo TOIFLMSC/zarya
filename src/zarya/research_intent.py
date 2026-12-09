@@ -257,7 +257,7 @@ def ordinary_question(question: str) -> bool:
     )
 
 
-def local_task(question: str) -> bool:
+def local_task(question: str, *, contextual_followup: bool = False) -> bool:
     """Whole local requests only; pronouns/history/forecast alone are never exclusions."""
     clean = re.sub(r"^\s*заря\b[,!:\s]*", "", question, flags=re.I).strip().rstrip("?!.")
     social = (
@@ -315,14 +315,19 @@ def local_task(question: str) -> bool:
         re.I,
     ):
         return True
-    if re.fullmatch(
+    if not contextual_followup and re.fullmatch(
         r"(?:а\s+)?(?:почему|как\s+так|подробнее|приведи\s+(?:ещ[её]\s+)?пример|"
         r"сколько\s+(?:дней|процентов)\s+(?:уже\s+)?(?:раст[её]м|раст[её]т|прибавил[аи]?))|"
+        r"(?:а|а\s+что\s+насч[её]т)\s+\$?\w{2,12}",
+        clean,
+        re.I,
+    ):
+        return True
+    if re.fullmatch(
         r"(?:что|кто)\s+(?:тут|здесь|на\s+(?:этом\s+)?(?:фото|видео|стикере|скрине))"
         r"(?:\s+(?:написано|изображено|показано))?|"
         r"(?:переведи|сократи|перепиши)\s+(?:(?:этот|эту|это)\s+)?(?:текст|фразу|абзац)"
         r"(?:\s+на\s+\w+)?[,\s:]*(?:пожалуйста)?|"
-        r"(?:а|а\s+что\s+насч[её]т)\s+\$?\w{2,12}|"
         r"(?:кратко\s+)?(?:поясни|объясни|перескажи|суммируй)\s+"
         r"(?:(?:этот|эту|переданный|переданную|выбранный|выбранную)\s+)?(?:пост|статью)",
         clean,

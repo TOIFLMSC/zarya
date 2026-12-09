@@ -448,7 +448,14 @@ class PhotoEngine:
             )
 
     async def enrich(
-        self, conn: Any, bot: str, chat: str, version: int, messages: list[dict[str, Any]]
+        self,
+        conn: Any,
+        bot: str,
+        chat: str,
+        version: int,
+        messages: list[dict[str, Any]],
+        *,
+        include_visible_text: bool = False,
     ) -> None:
         seen: set[int] = set()
         budget = 10000
@@ -466,6 +473,20 @@ class PhotoEngine:
                 if value[0] in seen:
                     note = "Другой кадр того же альбома; общий разбор уже приведён в контексте."
                 elif value[1] in {"completed", "cache"}:
+                    if include_visible_text and not await row(
+                        conn,
+                        "SELECT 1 FROM photo_items i JOIN events e ON e.id=i.event_id "
+                        "WHERE i.batch_id=? AND (i.message_id NOT IN (SELECT value FROM "
+                        "json_each(?)) OR COALESCE(json_type(e.payload,'$.message.photo'),"
+                        "json_type(e.payload,'$.edited_message.photo'),'')!='array') LIMIT 1",
+                        (value[0], json.dumps([item["message_id"] for item in messages])),
+                    ):
+                        try:
+                            observation = Observation.model_validate_json(value[2])
+                        except ValidationError:
+                            pass
+                        else:
+                            message["photo_visible_text"] = observation.visible_text
                     note = (
                         value[2][: min(1800, budget)]
                         if budget

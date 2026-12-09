@@ -228,6 +228,7 @@ class TelegramRuntime:
         self.bot: dict[str, Any] | None = None
         self.tasks: list[asyncio.Task[None]] = []
         self.last_poll: float | None = None
+        self.last_ingest: dict[str, float] | None = None
         self.vpn_retry_at = 0.0
         self.api_calls = 0
         self.admin_ready = asyncio.Event()
@@ -250,6 +251,7 @@ class TelegramRuntime:
             "error": self.error,
             "bot": self.bot,
             "last_poll": self.last_poll,
+            "last_ingest": self.last_ingest,
             "healthy": self.healthy,
             "workers": "running"
             if len(self.tasks) > 1 and all(not t.done() for t in self.tasks)
@@ -378,12 +380,29 @@ class TelegramRuntime:
                 )
             while True:
                 try:
+                    offset_start = time.perf_counter()
                     offset = await self.store.offset(bot_id)
+                    poll_start = time.perf_counter()
                     self.api_calls += 1
                     updates = await self.transport.updates(offset)
-                    answers = await self.store.ingest(
-                        bot_id, str(self.bot["username"]), updates, self.vpn
+                    poll_returned = time.perf_counter()
+                    sample = (
+                        {
+                            "updates": float(len(updates)),
+                            "poll_returned_at": time.time(),
+                            "offset_ms": (poll_start - offset_start) * 1000,
+                            "get_updates_ms": (poll_returned - poll_start) * 1000,
+                        }
+                        if updates else None
                     )
+                    answers = await self.store.ingest(
+                        bot_id, str(self.bot["username"]), updates, self.vpn, measured=sample,
+                    )
+                    if sample is not None:
+                        sample["poll_to_commit_ms"] = (time.perf_counter() - poll_returned) * 1000
+                        self.last_ingest = sample
+                        if sample["poll_to_commit_ms"] >= 500:
+                            logging.getLogger(__name__).warning("telegram_ingest_slow %s", sample)
                     if answers:
                         transport = cast(VpnTransport, self.transport)
                         for callback, text in answers:

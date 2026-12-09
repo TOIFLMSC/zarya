@@ -427,7 +427,7 @@ async def test_runtime_stops_before_ack_on_commit_failure(tmp_path, monkeypatch)
         await s.db.create_admin("test-hash")
         t = FakeTransport([event(1)])
 
-        async def fail(*args):
+        async def fail(*args, **kwargs):
             raise OSError("disk failure with SECRET")
 
         monkeypatch.setattr(s, "ingest", fail)
@@ -438,9 +438,54 @@ async def test_runtime_stops_before_ack_on_commit_failure(tmp_path, monkeypatch)
             assert t.offsets == [None]
             assert r.connection == "failed" and not r.healthy
             assert "SECRET" not in str(r.status())
+            assert r.status()["last_ingest"] is None
         finally:
             await r.stop()
         assert t.closed
+
+
+async def test_poll_timing_includes_gate_wait_before_acknowledgement(tmp_path):
+    polling = asyncio.Event()
+    release_poll = asyncio.Event()
+    returned = asyncio.Event()
+    next_poll = asyncio.Event()
+
+    class ControlledTransport(FakeTransport):
+        async def updates(self, offset):
+            if self.offsets:
+                self.offsets.append(offset)
+                next_poll.set()
+                await asyncio.Event().wait()
+            polling.set()
+            await release_poll.wait()
+            returned.set()
+            return await super().updates(offset)
+
+    async with store_at(tmp_path) as store:
+        await store.db.create_admin("test-hash")
+        transport = ControlledTransport([event(1, text="test-only content")])
+        runtime = TelegramRuntime(store, transport=transport)
+        runtime.start()
+        try:
+            await asyncio.wait_for(polling.wait(), timeout=2)
+            async with store.gate:
+                release_poll.set()
+                await asyncio.wait_for(returned.wait(), timeout=2)
+                assert transport.offsets == [None]
+                assert await store.offset("999") is None
+                assert await store.db.one("SELECT id FROM events") is None
+                assert runtime.status().get("last_ingest") is None
+            await asyncio.wait_for(next_poll.wait(), timeout=2)
+            assert transport.offsets == [None, 2]
+            assert await store.db.one("SELECT update_id FROM events") == (1,)
+            observed = runtime.status()["last_ingest"]
+            assert observed["updates"] == 1
+            assert observed["gate_wait_ms"] > 0
+            assert observed["poll_to_commit_ms"] >= observed["gate_wait_ms"]
+            assert observed["event_write_ms"] <= observed["transaction_ms"]
+            assert all(isinstance(value, (int, float)) for value in observed.values())
+        finally:
+            await runtime.stop()
 
 
 async def test_telegram_api_auth_csrf_and_decision(tmp_path):

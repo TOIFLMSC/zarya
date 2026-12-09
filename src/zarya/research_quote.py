@@ -8,6 +8,7 @@ import aiosqlite
 
 from zarya.dialogue_logic import topic_id
 from zarya.research_intent import (
+    local_task,
     market_followup,
     ordinary_question,
     search_kind,
@@ -69,6 +70,13 @@ def asset(text: str) -> str | None:
         ):
             found.add(value)
     return next(iter(found)) if len(found) == 1 else None
+
+
+def needs_market_context(text: str) -> bool:
+    """Leave ambiguous market shortcuts to the provenance-aware resolvers."""
+    return bool(CONFIRM.fullmatch(text)) or (
+        local_task(text) and (market_followup(text) or asset(text) in NAMES)
+    )
 
 
 def advance(text: str, previous: Quote | None) -> Quote | None:

@@ -154,6 +154,54 @@ async def test_cached_rows_still_expire_and_keep_scope_checks(tmp_path, monkeypa
                 assert not await valid_dependencies(conn, "999", "-100", 2, deps, read=read)
 
 
+async def test_repeated_ancestry_reads_keep_live_validation(tmp_path, monkeypatch):
+    from zarya.participant_provenance import valid as participant_valid
+
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        await store.ingest("999", "zarya_test", [event(4, -100, "Заря, как дела?")])
+        dialogue = DialogueEngine(store, FakeModel(ModelResult(text="Хорошо.")))
+        work = await answer(dialogue, None, 4)
+        await deliver(store, work, 100)
+        (outbox_id,) = await store.db.one("SELECT id FROM outbox WHERE job_id=?", (work["job_id"],))
+        snapshot = {
+            "retrieval_chat_id": "-100",
+            "source_access_version": 2,
+            "context_run_id": work["run_id"] + 1,
+            "context_refs": {
+                "humans": [], "media": [], "summaries": [],
+                "assistants": [{"run_id": work["run_id"], "outbox_id": outbox_id}],
+            },
+        }
+        async with store.db.transaction() as conn:
+            async with conn.execute("SELECT id FROM events WHERE update_id=4") as cursor:
+                (event_id,) = await cursor.fetchone()
+            deps = {**dependencies(), "replies": [{"message_id": 4, "event_id": event_id}]}
+            statements = []
+            await conn.set_trace_callback(statements.append)
+            try:
+                with MemoryRead(conn) as read:
+                    for _ in range(12):
+                        assert await participant_valid(conn, "999", snapshot, read=read)
+                        assert await valid_dependencies(conn, "999", "-100", 2, deps, read=read)
+                    assert sum("JOIN research_messages source" in s for s in statements) == 1
+                    assert sum("WITH RECURSIVE ancestors" in s for s in statements) == 1
+                    source_reads = sum(
+                        "FROM research_messages m JOIN events e" in s for s in statements
+                    )
+                    assert source_reads == 1
+                    expired = time.time() + RETENTION + 2
+                    with monkeypatch.context() as patch:
+                        patch.setattr("zarya.participant_provenance.time.time", lambda: expired)
+                        assert not await participant_valid(conn, "999", snapshot, read=read)
+                    await conn.execute(
+                        "UPDATE recent_messages SET text='changed' WHERE message_id=100"
+                    )
+                    assert not await participant_valid(conn, "999", snapshot, read=read)
+            finally:
+                await conn.set_trace_callback(None)
+
+
 @pytest.mark.parametrize("mode", ["legacy", "shadow", "graph"])
 async def test_exact_context_and_model_input_with_and_without_cache(tmp_path, mode, monkeypatch):
     async with store_at(tmp_path) as store:

@@ -289,21 +289,32 @@ class SafeFetcher:
                         if kind not in {"text/html", "text/plain", "application/xhtml+xml"}:
                             raise ValueError("unsupported_content")
                         data = bytearray()
+                        truncated = False
                         async for chunk in response.content.iter_chunked(16384):
+                            remaining = MAX_BYTES - len(data)
+                            if len(chunk) > remaining:
+                                data.extend(chunk[:remaining])
+                                truncated = True
+                                break
                             data.extend(chunk)
-                            if len(data) > MAX_BYTES:
-                                raise ValueError("size_limit")
+                        if truncated and (post or kind == "text/plain"):
+                            raise ValueError("size_limit")
                         text = bytes(data).decode(response.charset or "utf-8", "replace")
                         parser = TelegramPostParser(post) if post else TextParser()
                         if post and kind == "text/plain":
                             raise ValueError("no_readable_text")
                         if kind != "text/plain":
                             parser.feed(text)
-                            text = "\n".join(
-                                " ".join(p.split())
-                                for p in "".join(parser.parts).splitlines()
-                                if p.strip()
-                            )
+                            if truncated:
+                                text = parser.description.strip()
+                                if not text:
+                                    raise ValueError("size_limit")
+                            else:
+                                text = "\n".join(
+                                    " ".join(p.split())
+                                    for p in "".join(parser.parts).splitlines()
+                                    if p.strip()
+                                )
                         host = (urlsplit(current).hostname or "").lower()
                         video = host in {
                             "youtube.com",
@@ -315,13 +326,13 @@ class SafeFetcher:
                             "twitter.com",
                             "www.twitter.com",
                         }
-                        if video:
+                        if video and not truncated:
                             text = (parser.title + "\n" + parser.description).strip()
                         source.update(
                             url=post or current,
                             title=parser.title.strip()[:300] or host,
                             text=text[:12000],
-                            coverage="metadata_only" if video else "partial_text",
+                            coverage="metadata_only" if video or truncated else "partial_text",
                             hash=hashlib.sha256(text.encode()).hexdigest(),
                         )
                         if not text:
