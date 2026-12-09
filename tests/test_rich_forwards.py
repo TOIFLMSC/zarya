@@ -704,6 +704,7 @@ async def test_selected_post_can_open_a_link_from_its_contents(tmp_path, deliver
     "operation", [
         "reuse", "refresh", "search", "search_injection", "offline", "expired",
         "expired_during_fetch", "expired_after_refresh", "expired_after_search", "own_photo",
+        "study",
     ],
 )
 async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path, operation):
@@ -714,6 +715,7 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
     project = "https://example.net/agents"
     excerpt = "Agent Inbox подключает агентов к SMS. RETAINED_DETAIL_TEST."
     photo_url = "https://example.org/second"
+    study = "Проведи исследование и сравни цены Agent Inbox и Twilio."
     sent_text = "Agent Inbox работает с SMS."
     if operation == "search_injection":
         sent_text += " PRIVATE_TEST_17"
@@ -762,13 +764,18 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
                 refresh = choice in {"refresh", "expired", "expired_during_fetch",
                                      "expired_after_refresh", "own_photo"}
                 decision = {
-                    "mode": "search" if search else "read",
+                    "mode": "search" if search else "read" if refresh else "reuse",
                     "search_focus": "channels" if search else None,
                     "search_source_id": target["id"] if search else None,
                     "link_id": target["id"] if refresh else None,
                 }
             else:
                 link_id = 1
+                if operation == "study" and saw_parent:
+                    assert data["question"] == study and "previous_answer" not in data
+                    return ModelResult(text=json.dumps({
+                        "mode": "search", "public_question": study, "link_id": None,
+                    }))
                 if operation == "own_photo" and saw_parent:
                     link_id = next(
                         (entry["id"] for entry in data["candidate_links"]
@@ -800,6 +807,7 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
             "refresh": "Открой сайт ещё раз и скажи, что она делает.",
             "search": "А какие каналы поддерживает сейчас? Проверь.",
             "search_injection": "А что говорят в независимых источниках?",
+            "study": study,
             "expired_after_refresh": "Открой сайт ещё раз.",
             "expired_after_search": "А какие каналы поддерживает сейчас? Проверь.",
             "own_photo": "Заря, что по ссылке на этой фотографии?",
@@ -866,6 +874,12 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
             return
         follow = await answer(dialogue, research, 5)
         body = json.loads(follow["request"]["input"])
+        if operation == "study":
+            (search,) = choose.calls
+            assert "Twilio" in json.loads(search["input"])["question"]
+            assert "RETAINED_DETAIL_TEST" not in search["input"]
+            assert not choose.retained
+            return
         assert fetch.calls == ([project] if operation == "refresh" else [])
         if operation != "offline":
             (provided,) = choose.retained
@@ -927,6 +941,7 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
                 assert erased["state"] == "cancelled" and not erased["sources"]
         if operation in {"reuse", "offline"}:
             assert any(s["excerpt"] == excerpt for s in body["assistant_reply"]["research"])
+            assert "не дополняй его примерами из памяти" in follow["request"]["instructions"]
             assert follow["snapshot"]["reply_research_ids"] == [first["snapshot"]["research_id"]]
         if operation == "reuse":
             await deliver(store, follow, 6)

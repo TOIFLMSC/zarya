@@ -290,7 +290,7 @@ class ResearchEngine:
             if news or text_only or wants_search(speaker_question)
             else "read"
         )
-        if research_reply and not (
+        if research_reply and profile != "study" and not (
             speaker_links or forwarded or text_only or news or quote or market_question
             or reply_with_attachment
         ):
@@ -688,8 +688,9 @@ class ResearchEngine:
             [{"id": s["id"], "url": s["url"], "origin": "reply"} for s in retained]
             if retained is not None else post_candidates(work["sources"], sources)
         )
+        modes = ["reuse", "read", "search"] if retained is not None else ["read", "search"]
         decision_fields = {
-            "mode": {"type": "string", "enum": ["read", "search"]},
+            "mode": {"type": "string", "enum": modes},
             "link_id": {"type": ["integer", "null"]},
             **(
                 {
@@ -796,7 +797,7 @@ class ResearchEngine:
                 if not isinstance(decision, dict) or set(decision) - decision_fields.keys():
                     raise ValueError
                 mode = decision.get("mode")
-                if mode not in ("read", "search"):
+                if mode not in modes:
                     raise ValueError
                 link_id = decision.get("link_id")
                 if link_id is not None and (
@@ -820,6 +821,12 @@ class ResearchEngine:
                     ):
                         raise ValueError
                     public_question = reply_search_question(focus, candidates[source_id - 1]["url"])
+                elif (
+                    (mode == "read") != (link_id is not None)
+                    or decision.get("search_focus") is not None
+                    or decision.get("search_source_id") is not None
+                ):
+                    raise ValueError
                 if link_id is not None:
                     link = candidates[link_id - 1]
                     chosen = {"requested_url": link["url"], "linked_from": link["origin"]}
