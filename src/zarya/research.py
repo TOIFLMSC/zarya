@@ -6,9 +6,11 @@ import re
 import time
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiosqlite
 
+from zarya import group_history, reply_research
 from zarya.dialogue_logic import NEWER_JOB, SUPERSEDABLE_JOB
 from zarya.memory_logic import epoch
 from zarya.models import Settings
@@ -31,6 +33,7 @@ from zarya.research_logic import (
     API_FEEDS,
     SEARCH_TOOL_LIMIT,
     search_policy,
+    trim_url,
     urls,
     valid_run,
     wants_search,
@@ -50,6 +53,7 @@ from zarya.research_plan import (
     INTENT,
     OUTPUT_CONTRACT,
     POST_INTENT_PROMPT,
+    REPLY_INTENT_PROMPT,
     followup_input,
     hosted_search_input,
     merge_analysis,
@@ -70,6 +74,7 @@ from zarya.youtube import video_id
 
 INITIAL_OUTPUT_TOKENS = 12_000
 FOLLOWUP_OUTPUT_TOKENS = 6_000
+VISIBLE_WEB_LINK = re.compile(r"(?<![\w@/.-])(?:https?://|www\.)[^\s<>]+", re.I)
 
 
 def evidence_url(value: str) -> str:
@@ -95,6 +100,44 @@ def source_has_evidence(source: dict[str, Any]) -> bool:
     )
 
 
+def linked_pages(text: str) -> list[str]:
+    # Addresses recognized in content are optional, not equivalent to speaker-supplied URLs.
+    links = []
+    for visible in VISIBLE_WEB_LINK.findall(text):
+        value = trim_url(visible)
+        if value.lower().startswith("www."):
+            value = "https://" + value
+        if not ordinary_web_page(value):
+            continue
+        target = check_target(value)
+        if urlsplit(target).query:
+            continue
+        links.append(target)
+    return links
+
+
+def post_candidates(
+    entries: list[dict[str, Any]], sources: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    candidates: dict[str, str] = {}
+    for source in sources:
+        if source.get("coverage") == "x_post_text" and source_has_evidence(source):
+            for url in linked_pages(source["text"]):
+                candidates.setdefault(url, "x_post")
+    for entry in entries:
+        if entry.get("candidate_only") is True:
+            candidates.setdefault(entry["requested_url"], "photo")
+    for source in sources:
+        for key in ("requested_url", "url", "verified_url"):
+            if value := source.get(key):
+                for url in linked_pages(value):
+                    candidates.pop(url, None)
+    return [
+        {"id": number, "url": url, "origin": origin}
+        for number, (url, origin) in enumerate(list(candidates.items())[:3], 1)
+    ]
+
+
 class ResearchEngine:
     def __init__(
         self, store: TelegramStore, adapter: ModelAdapter | None, fetcher: Fetcher | None = None
@@ -118,6 +161,7 @@ class ResearchEngine:
         *,
         text_only: bool = False,
         bound_post: bool = False,
+        research_reply: dict[str, Any] | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
         existing = await row(conn, "SELECT id,state FROM research_runs WHERE job_id=?", (job,))
         if existing:
@@ -133,6 +177,7 @@ class ResearchEngine:
             return False, None
         question = str(message.get("text") or message.get("caption") or "")[:4000]
         selected_urls = urls(message, skip_navigation=True)
+        speaker_links = bool(selected_urls)
         direct_web_page = bool(selected_urls) and all(map(ordinary_web_page, selected_urls))
         material = ""
         manifest = [{"message_id": message["message_id"], "event_id": event}]
@@ -238,11 +283,34 @@ class ResearchEngine:
             if news or text_only or wants_search(speaker_question)
             else "read"
         )
+        if research_reply and not (
+            speaker_links or forwarded or text_only or news or quote or market_question
+        ):
+            mode = "reply_decide"
+            question = speaker_question
+            # The parent remains the owner of the retained evidence.
+            await conn.execute(
+                "UPDATE jobs SET payload=json_set(payload,'$.research_reply',json(?)) WHERE id=?",
+                (json.dumps(research_reply), job),
+            )
+            material = ""
+            selected_urls = []
         if not selected_urls and not material and mode == "read":
             return False, None
         source_requests = [
             {"requested_url": url, "news_recheck": bool(news)} for url in selected_urls
         ]
+        if mode == "decide" and not text_only:
+            queued_pages = {page for url in selected_urls for page in linked_pages(url)}
+            photo_links = dict.fromkeys(
+                url
+                for source in selected["messages"]
+                for url in linked_pages(source.get("photo_visible_text", ""))
+                if url not in queued_pages
+            )
+            source_requests.extend(
+                {"requested_url": url, "candidate_only": True} for url in list(photo_links)[:3]
+            )
         cursor = await conn.execute(
             "INSERT INTO "
             "research_runs(job_id,bot_id,chat_id,scope,access_version,state,mode,qu"
@@ -267,6 +335,11 @@ class ResearchEngine:
             ),
         )
         assert cursor.lastrowid is not None
+        if mode == "reply_decide" and research_reply:
+            await conn.executemany(
+                "INSERT INTO research_reply_dependencies(research_id,source_id) VALUES (?,?)",
+                [(cursor.lastrowid, source_id) for source_id in research_reply["ids"]],
+            )
         return True, None
 
     async def valid(self, conn: aiosqlite.Connection, research_id: int) -> bool:
@@ -302,7 +375,9 @@ class ResearchEngine:
             "state": run[0],
             "mode": run[1],
             "provided_post": run[2],
-            "sources": json.loads(run[3]),
+            "sources": [
+                source for source in json.loads(run[3]) if not source.get("candidate_only")
+            ],
             "analysis": json.loads(run[4]) if run[4] else None,
             "error": run[5],
             "video_watched": False,
@@ -315,8 +390,8 @@ class ResearchEngine:
                 "SELECT "
                 "r.id,r.job_id,r.bot_id,r.chat_id,r.scope,r.question,r.material,r.sourc"
                 "es,r.model,r.reasoning,r.settings_version,r.created_at,r.profile,r.mode,"
-                "r.public_question FROM "
-                "research_runs r JOIN jobs j ON j.id=r.job_id WHERE r.bot_id=? AND "
+                "r.public_question,r.access_version,json_extract(j.payload,'$.research_reply') "
+                "FROM research_runs r JOIN jobs j ON j.id=r.job_id WHERE r.bot_id=? AND "
                 "r.state='queued' AND j.state='pending' ORDER BY r.id LIMIT 1",
                 (bot,),
             )
@@ -340,6 +415,8 @@ class ResearchEngine:
                         "profile",
                         "mode",
                         "public_question",
+                        "access_version",
+                        "research_reply",
                     ),
                     value,
                     strict=True,
@@ -362,6 +439,8 @@ class ResearchEngine:
                 )
                 return {"skip": True}
             work["sources"] = json.loads(work["sources"])
+            if work["research_reply"]:
+                work["research_reply"] = json.loads(work["research_reply"])
             work["news_recheck"] = bool(work["sources"]) and all(
                 entry.get("news_recheck") is True for entry in work["sources"]
             )
@@ -381,6 +460,11 @@ class ResearchEngine:
             )
             return work
 
+    async def fetch_source(self, entry: dict[str, Any]) -> dict[str, Any]:
+        url = entry["requested_url"]
+        source = entry if "coverage" in entry else await self.fetcher.fetch(url)
+        return {**entry, **source, "requested_url": url}
+
     async def execute(self, work: dict[str, Any]) -> None:
         started = time.monotonic()
         work["phase"] = INITIAL
@@ -388,42 +472,34 @@ class ResearchEngine:
         sources: list[dict[str, Any]] = []
         result = None
         try:
-            for entry in work["sources"]:
-                if telegram_navigation(entry["requested_url"]):
-                    continue
-                source = (
-                    entry
-                    if "coverage" in entry
-                    else await self.fetcher.fetch(entry["requested_url"])
-                )
-                source.setdefault("requested_url", entry["requested_url"])
-                source["id"] = len(sources) + 1
-                sources.append(source)
-            if work["mode"] == "decide":
-                work["public_question"] = await self.decide_post(work, sources)
-                if not work["public_question"]:
+            if work.get("research_reply") and work["mode"] != "reply_decide":
+                async with self.store.gate, self.db.transaction() as conn:
+                    if not await self.search_current(conn, work, "fetching"):
+                        await conn.execute(
+                            "UPDATE research_runs SET state='cancelled' WHERE id=?", (work["id"],),
+                        )
+                        return
+            async with asyncio.TaskGroup() as fetches:
+                pending = [
+                    fetches.create_task(self.fetch_source(entry))
+                    for entry in work["sources"]
+                    if not entry.get("candidate_only")
+                    and not telegram_navigation(entry["requested_url"])
+                ]
+            sources = [{**task.result(), "id": number} for number, task in enumerate(pending, 1)]
+            if work["mode"] in {"decide", "reply_decide"}:
+                continue_fetch, chosen = await self.decide_post(work, sources)
+                if not continue_fetch:
                     return
+                if chosen:
+                    sources.append({**await self.fetch_source(chosen), "id": len(sources) + 1})
             async with self.store.gate, self.db.transaction() as conn:
-                run = await row(
-                    conn, "SELECT mode,state FROM research_runs WHERE id=?", (work["id"],)
-                )
-                settings = Settings.model_validate_json(
-                    (await row(conn, "SELECT document FROM settings WHERE id=1", ()))[0]
-                )
-                valid = (
-                    await self.valid(conn, work["id"])
-                    and await self.current_job(conn, work["job_id"])
-                    and run[1] == "fetching"
-                    and settings.research_enabled
-                    and settings.dialogue_enabled
-                    and await epoch(conn, work["bot_id"]) == work["epoch"]
-                )
-                job = await row(conn, "SELECT state FROM jobs WHERE id=?", (work["job_id"],))
-                if not valid or not job or job[0] != "pending":
+                if not await self.search_current(conn, work, "fetching"):
                     await conn.execute(
                         "UPDATE research_runs SET state='cancelled' WHERE id=?", (work["id"],)
                     )
                     return
+                run = await row(conn, "SELECT mode FROM research_runs WHERE id=?", (work["id"],))
                 unsafe = any(
                     str(s.get("error") or "").startswith(("private", "unsafe")) for s in sources
                 )
@@ -443,6 +519,7 @@ class ResearchEngine:
                 ]
                 fallback = bool(
                     run[0] == "read" and fallback_sources and self.adapter and not unsafe
+                    and not any(source.get("linked_from") for source in sources)
                 )
                 if (run[0] == "read" and not fallback) or self.adapter is None or unsafe:
                     await conn.execute(
@@ -467,6 +544,8 @@ class ResearchEngine:
                             source.setdefault("youtube", {})["fallback_used"] = True
                 work["can_followup"] = run[0] == "search" and work["profile"] != "answer"
                 limit = SEARCH_TOOL_LIMIT - (FOLLOWUP_TOOLS if work["can_followup"] else 0)
+                if work.get("research_reply") and work["profile"] == "answer":
+                    limit = 3
                 search_input = (
                     hosted_search_input(
                         "Найди доступное описание и сведения о содержании именно этих "
@@ -571,19 +650,46 @@ class ResearchEngine:
             result = ModelResult(state="unknown", error="research_uncertain")
         await self.finish(work, sources, result, int((time.monotonic() - started) * 1000))
 
-    async def decide_post(self, work: dict[str, Any], sources: list[dict[str, Any]]) -> str | None:
-        """Commit a single no-tools decision before making a separate web request eligible."""
+    async def decide_post(
+        self, work: dict[str, Any], sources: list[dict[str, Any]]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Commit the decision and any authorized follow-up read before performing it."""
+        retained: list[dict[str, Any]] | None = None
+        previous_answer = ""
+        if work["mode"] == "reply_decide":
+            async with self.store.gate, self.db.transaction() as conn:
+                cached = await self.retained(conn, work)
+                if not cached:
+                    await conn.execute(
+                        "UPDATE research_runs SET state='cancelled' WHERE id=?", (work["id"],),
+                    )
+                    return False, None
+                retained = reply_research.compact(cached)
+                sent = await row(
+                    conn, "SELECT json_extract(payload,'$.text') FROM outbox WHERE id=?",
+                    (work["research_reply"]["proof"]["outbox_id"],),
+                )
+                previous_answer = str(sent[0] or "")[:1000] if sent else ""
+        candidates = (
+            [{"id": s["id"], "url": s["url"], "origin": "reply"} for s in retained]
+            if retained is not None else post_candidates(work["sources"], sources)
+        )
         request = {
             "model": work["model"],
             "reasoning": {"effort": "low"},
             "max_output_tokens": 700,
             "store": False,
-            "instructions": POST_INTENT_PROMPT,
+            "instructions": REPLY_INTENT_PROMPT if retained is not None else POST_INTENT_PROMPT,
             "input": json.dumps(
                 {
                     "question": work["question"],
                     "selected_material": work["material"],
                     "sources": sources,
+                    "candidate_links": candidates,
+                    **(
+                        {"retained_sources": retained, "previous_answer": previous_answer}
+                        if retained is not None else {}
+                    ),
                 },
                 ensure_ascii=False,
             ),
@@ -598,8 +704,9 @@ class ResearchEngine:
                         "properties": {
                             "mode": {"type": "string", "enum": ["read", "search"]},
                             "public_question": {"type": "string"},
+                            "link_id": {"type": ["integer", "null"]},
                         },
-                        "required": ["mode", "public_question"],
+                        "required": ["mode", "public_question", "link_id"],
                     },
                 }
             },
@@ -610,7 +717,7 @@ class ResearchEngine:
                 await conn.execute(
                     "UPDATE research_runs SET state='cancelled' WHERE id=?", (work["id"],)
                 )
-                return None
+                return False, None
             unsafe = any(
                 str(s.get("error") or "").startswith(("private", "unsafe")) for s in sources
             )
@@ -625,7 +732,7 @@ class ResearchEngine:
                         work["id"],
                     ),
                 )
-                return None
+                return False, None
             await conn.execute(
                 "UPDATE research_runs SET state='search_started',sources=? WHERE id=?",
                 (json.dumps(sources, ensure_ascii=False), work["id"]),
@@ -639,7 +746,13 @@ class ResearchEngine:
                     work["model"],
                     stamp(),
                     work["settings_version"],
-                    json.dumps(request, ensure_ascii=False),
+                    json.dumps(
+                        request if retained is None else {
+                            **request,
+                            "input": json.dumps({"research_ids": work["research_reply"]["ids"]}),
+                        },
+                        ensure_ascii=False,
+                    ),
                     pricing_profile(work["model"]),
                     work["id"],
                     INTENT,
@@ -654,19 +767,30 @@ class ResearchEngine:
         except Exception:
             result = ModelResult(state="unknown", error="research_intent_uncertain")
         public_question = None
+        chosen = None
         if result.state == "completed":
             try:
                 decision = json.loads(result.text)
-                if not isinstance(decision, dict) or set(decision) != {"mode", "public_question"}:
+                if not isinstance(decision, dict) or set(decision) - {
+                    "mode", "public_question", "link_id",
+                }:
                     raise ValueError
-                query = decision["public_question"]
-                if not isinstance(query, str) or decision["mode"] not in ("read", "search"):
+                query = decision.get("public_question")
+                if not isinstance(query, str) or decision.get("mode") not in ("read", "search"):
                     raise ValueError
                 query = query.strip()
+                link_id = decision.get("link_id")
+                if link_id is not None and (
+                    type(link_id) is not int or not 1 <= link_id <= len(candidates)
+                ):
+                    raise ValueError
+                if decision["mode"] == "search" and not 0 < len(query) <= 700:
+                    raise ValueError
                 if decision["mode"] == "search":
-                    if not 0 < len(query) <= 700:
-                        raise ValueError
                     public_question = query
+                if link_id is not None:
+                    link = candidates[link_id - 1]
+                    chosen = {"requested_url": link["url"], "linked_from": link["origin"]}
             except (ValueError, TypeError):
                 result.state, result.error = "invalid", "invalid_research_intent"
         async with self.store.gate, self.db.transaction() as conn:
@@ -694,23 +818,46 @@ class ResearchEngine:
             )
             if updated.rowcount == 1:
                 next_state = (
-                    "cancelled" if not valid else "fetching" if public_question else result.state
+                    "cancelled" if not valid
+                    else "fetching" if public_question or chosen
+                    else result.state
+                )
+                next_sources = [*sources, chosen] if valid and chosen else sources
+                reuse = (
+                    valid and retained is not None and result.state == "completed"
+                    and not (public_question or chosen)
                 )
                 await conn.execute(
                     "UPDATE research_runs SET mode=?,state=?,public_question=?,error_code=?,"
-                    "finished_at=? WHERE id=? AND state='search_started'",
+                    "finished_at=?,sources=? WHERE id=? AND state='search_started'",
                     (
-                        "search" if valid and public_question else "read",
+                        "search" if valid and public_question else "reuse" if reuse else "read",
                         next_state,
                         public_question if valid else None,
                         result.error,
                         None if next_state == "fetching" else stamp(),
+                        json.dumps(next_sources, ensure_ascii=False),
                         work["id"],
                     ),
                 )
         if cancelled:
             raise asyncio.CancelledError
-        return public_question if updated.rowcount == 1 and valid else None
+        if updated.rowcount != 1 or not valid:
+            return False, None
+        work["public_question"] = public_question
+        return bool(public_question or chosen), chosen
+
+    async def retained(
+        self, conn: aiosqlite.Connection, work: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        binding = work.get("research_reply")
+        if not binding:
+            return []
+        bot, chat, grant = work["bot_id"], work["chat_id"], work["access_version"]
+        if not await group_history.previous_current(conn, bot, chat, grant, binding["proof"]):
+            return []
+        loaded = await reply_research.load(conn, bot, chat, grant, binding["proof"])
+        return loaded[1] if loaded and loaded[0] == binding["ids"] else []
 
     async def search_current(
         self,
@@ -730,6 +877,7 @@ class ResearchEngine:
             and await self.current_job(conn, work["job_id"])
             and await self.valid(conn, work["id"])
             and await epoch(conn, work["bot_id"]) == work["epoch"]
+            and (not work.get("research_reply") or await self.retained(conn, work))
         )
 
     async def finish(
@@ -1203,6 +1351,10 @@ class ResearchEngine:
         )
         for field in ("sources", "result", "actions"):
             data[field] = json.loads(data[field]) if data[field] else None
+        if data["sources"]:
+            data["sources"] = [
+                source for source in data["sources"] if not source.get("candidate_only")
+            ]
         calls = await self.db.all(
             "SELECT "
             "model,pricing_profile,state,usage_json,latency_ms,cost_usd,"

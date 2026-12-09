@@ -9,7 +9,19 @@ import aiosqlite
 
 from zarya.memory_read import MemoryRead
 from zarya.participant_context import RETENTION, valid_participant_sources
-from zarya.source_material import one
+
+SENT_PART = (
+    "SELECT m.received_at FROM outbox o "
+    "CROSS JOIN dialogue_runs r ON r.id=? AND r.job_id=o.job_id "
+    "JOIN jobs j ON j.id=r.job_id JOIN research_messages source "
+    "ON source.bot_id=r.bot_id AND source.chat_id=r.chat_id "
+    "AND source.message_id=r.message_id AND source.event_id=j.event_id "
+    "AND source.access_version=o.access_version JOIN recent_messages m "
+    "ON m.bot_id=o.bot_id AND m.chat_id=o.chat_id AND m.message_id=o.message_id "
+    "WHERE o.id=? AND o.bot_id=? AND o.chat_id=? AND o.access_version=? AND o.state='sent' "
+    "AND r.mode='live' AND r.state='completed' AND m.role='assistant' "
+    "AND json_extract(o.payload,'$.text')=m.text"
+)
 
 
 async def valid(
@@ -35,7 +47,6 @@ async def valid(
             "SELECT state,version,member_state FROM telegram_access "
             "WHERE bot_id=? AND subject_id=?",
             (bot, chat),
-            cache=False,
         )
         if (
             not access
@@ -52,27 +63,28 @@ async def valid(
         roots = {r["run_id"] for r in refs["assistants"]}
         if roots and max(roots) >= snapshot.get("context_run_id", max(roots) + 1):
             return False
-        async with conn.execute(
-            "WITH RECURSIVE ancestors(id) AS (SELECT value FROM json_each(?) UNION "
-            "SELECT e.parent_run_id FROM context_run_edges e JOIN ancestors a ON e.run_id=a.id) "
-            "SELECT r.id,r.bot_id,r.chat_id,r.mode,r.state,json_remove(r.snapshot,"
-            "'$.request','$.context','$.settings','$.research','$.retrieval',"
-            "'$.participant_context','$.context_budget','$.question_text',"
-            "'$.behavior','$.incoming') "
-            "FROM dialogue_runs r "
-            "JOIN ancestors a ON a.id=r.id ORDER BY r.id",
-            (json.dumps(sorted(roots)),),
-        ) as cursor:
-            parents = await cursor.fetchall()
-        if not roots <= {r[0] for r in parents}:
-            return False
-        async with conn.execute(
-            "SELECT run_id,parent_run_id FROM context_run_edges WHERE run_id IN "
-            "(SELECT value FROM json_each(?))",
-            (json.dumps([r[0] for r in parents]),),
-        ) as cursor:
-            edges: dict[int, set[int]] = {}
-            for child, parent_id in await cursor.fetchall():
+        parents = []
+        edges: dict[int, set[int]] = {}
+        if roots:
+            parents = await read.all(
+                conn,
+                "WITH RECURSIVE ancestors(id) AS (SELECT value FROM json_each(?) UNION "
+                "SELECT e.parent_run_id FROM context_run_edges e JOIN ancestors a ON e.run_id=a.id)"
+                " SELECT r.id,r.bot_id,r.chat_id,r.mode,r.state,json_remove(r.snapshot,"
+                "'$.request','$.context','$.settings','$.research','$.retrieval',"
+                "'$.participant_context','$.context_budget','$.question_text',"
+                "'$.behavior','$.incoming') "
+                "FROM dialogue_runs r JOIN ancestors a ON a.id=r.id ORDER BY r.id",
+                (json.dumps(sorted(roots)),),
+            )
+            if not roots <= {r[0] for r in parents}:
+                return False
+            for child, parent_id in await read.all(
+                conn,
+                "SELECT run_id,parent_run_id FROM context_run_edges WHERE run_id IN "
+                "(SELECT value FROM json_each(?))",
+                (json.dumps([r[0] for r in parents]),),
+            ):
                 edges.setdefault(child, set()).add(parent_id)
         documents = [(None, snapshot)]
         for rid, parent_bot, parent_chat, mode, state, raw in parents:
@@ -114,13 +126,16 @@ async def valid(
             conn, bot, chat, grant, list(humans.values()), cutoff
         ):
             return False
-        async with conn.execute(
-            "SELECT id,result,manifest,media_refs FROM participant_summary_blocks "
-            "WHERE id IN (SELECT value FROM json_each(?)) AND bot_id=? AND chat_id=? "
-            "AND access_version=? AND state='completed' AND result IS NOT NULL",
-            (json.dumps(list(summaries)), bot, chat, grant),
-        ) as cursor:
-            summary_rows = list(await cursor.fetchall())
+        summary_rows = (
+            await read.all(
+                conn,
+                "SELECT id,result,manifest,media_refs FROM participant_summary_blocks "
+                "WHERE id IN (SELECT value FROM json_each(?)) AND bot_id=? AND chat_id=? "
+                "AND access_version=? AND state='completed' AND result IS NOT NULL",
+                (json.dumps(sorted(summaries)), bot, chat, grant),
+            )
+            if summaries else []
+        )
         if len(summary_rows) != len(summaries):
             return False
         for bid, text, manifest, summary_media in summary_rows:
@@ -130,23 +145,12 @@ async def valid(
                 return False
             for r in json.loads(summary_media):
                 media[r["id"]] = r
-        count = await one(
-            conn,
-            "SELECT COUNT(*) FROM json_each(?) ref JOIN outbox o "
-            "ON o.id=json_extract(ref.value,'$.outbox_id') JOIN dialogue_runs r "
-            "ON r.job_id=o.job_id AND r.id=json_extract(ref.value,'$.run_id') "
-            "JOIN jobs j ON j.id=r.job_id JOIN research_messages source "
-            "ON source.bot_id=r.bot_id AND source.chat_id=r.chat_id "
-            "AND source.message_id=r.message_id AND source.event_id=j.event_id "
-            "AND source.access_version=o.access_version JOIN recent_messages m "
-            "ON m.bot_id=o.bot_id AND m.chat_id=o.chat_id AND m.message_id=o.message_id "
-            "WHERE o.bot_id=? AND o.chat_id=? AND o.access_version=? AND o.state='sent' "
-            "AND r.mode='live' AND r.state='completed' AND m.role='assistant' "
-            "AND m.received_at>? AND json_extract(o.payload,'$.text')=m.text",
-            (json.dumps(list(parts.values())), bot, chat, grant, cutoff),
-        )
-        if count[0] != len(parts):
-            return False
+        for part in parts.values():
+            sent = await read.one(
+                conn, SENT_PART, (part["run_id"], part["outbox_id"], bot, chat, grant),
+            )
+            if not sent or sent[0] is None or sent[0] <= cutoff:
+                return False
         from zarya.avatar_logic import valid as avatar_valid
         from zarya.media_logic import refs_valid
         from zarya.memory_context import valid_snapshot

@@ -29,7 +29,7 @@ const evidenceErrors: Record<string, string> = {
   invalid_evidence_source_limit: "Результат превышает допустимое число источников.",
 };
 const researchState = (state: string, mode: string) =>
-  mode === "decide" && state === "search_started"
+  (mode === "decide" || mode === "reply_decide") && state === "search_started"
     ? "Выбор действия"
     : (states[state] ?? state);
 const coverage: Record<string, string> = {
@@ -218,7 +218,9 @@ export function ResearchPanel({
                 <strong>
                   {item.mode === "search"
                     ? "Поиск и проверка"
-                    : "Разбор материала"}{" "}
+                    : item.mode === "reuse"
+                      ? "Сохранённые источники"
+                      : "Разбор материала"}{" "}
                   · #{item.id}
                 </strong>
                 <small>
@@ -354,7 +356,11 @@ export function ResearchPanel({
                 {detail.mode === "search" ? "Найденные источники" : "Материалы"}
               </h3>
               {detail.sources.length === 0 && (
-                <p className="muted">Источников пока нет.</p>
+                <p className="muted">
+                  {detail.mode === "reuse"
+                    ? "Использованы источники из сообщения, на которое ответил собеседник."
+                    : "Источников пока нет."}
+                </p>
               )}
               {detail.sources.map((s) => (
                 <article className="research-source" key={s.id}>

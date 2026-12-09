@@ -1,10 +1,11 @@
 """Numeric diagnostics only; never part of prompts, permissions or replay inputs."""
 
+import asyncio
 import json
 import math
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from typing import Any
 
 import aiosqlite
@@ -14,6 +15,10 @@ STAGES = (
     "claim_ms",
     "context_ms",
     "prepare_ms",
+    "prepare_gate_wait_ms",
+    "prepare_db_wait_ms",
+    "prepare_db_work_ms",
+    "prepare_local_ms",
     "model_ms",
     "postprocess_ms",
     "finish_wait_ms",
@@ -52,6 +57,32 @@ def encode(value: dict[str, Any]) -> str:
 
 def elapsed(start: float) -> float:
     return max(0, (time.monotonic() - start) * 1000)
+
+
+def add_duration(measured: dict[str, Any], stage: str, start: float) -> None:
+    measured[stage] = measured.get(stage, 0) + max(0, (time.perf_counter() - start) * 1000)
+
+
+@asynccontextmanager
+async def preparing(
+    work: dict[str, Any],
+    transaction: AbstractAsyncContextManager[aiosqlite.Connection],
+    gate: asyncio.Lock | None = None,
+) -> AsyncIterator[aiosqlite.Connection]:
+    measured = work.setdefault("timings", {})
+    active = "prepare_ms" not in measured
+    waiting_gate = time.perf_counter()
+    async with gate if gate is not None else nullcontext():
+        if active and gate is not None:
+            add_duration(measured, "prepare_gate_wait_ms", waiting_gate)
+        waiting_db = time.perf_counter()
+        async with transaction as conn:
+            if active:
+                add_duration(measured, "prepare_db_wait_ms", waiting_db)
+            began = time.perf_counter()
+            yield conn
+        if active:
+            add_duration(measured, "prepare_db_work_ms", began)
 
 
 class Clock:

@@ -72,6 +72,10 @@ async def test_api_separate_from_preparation_live_first_part_and_replay(tmp_path
         detail = await engine.details(work["run_id"])
         stages = detail["timing"]["stages"]
         assert stages["prepare_ms"] >= 70 and stages["model_ms"] >= 30
+        assert stages["prepare_local_ms"] >= 70
+        assert all(stages[key] >= 0 for key in (
+            "prepare_gate_wait_ms", "prepare_db_wait_ms", "prepare_db_work_ms",
+        ))
         assert detail["call"]["latency_ms"] == int(stages["model_ms"])
         assert "total_first_reply_ms" not in stages
         assert detail["timing"]["status"] == "pending"

@@ -621,6 +621,253 @@ async def test_private_question_and_forward_read_public_link_and_reply_once(
         assert await store.db.all("SELECT message_id FROM dialogue_runs") == [(3,)]
 
 
+@pytest.mark.parametrize("delivery", ["adjacent", "reply"])
+@pytest.mark.parametrize("origin", ["photo", "x_post"])
+async def test_selected_post_can_open_a_link_from_its_contents(tmp_path, delivery, origin):
+    x_url = "https://x.com/i/status/213060000000000001"
+    project_url = "https://example.net/agent-inbox"
+    question = "Че там по ссылке Заря?"
+    date = int(time.time())
+    post = photo(3, caption=x_url)
+    post["message"].update(date=date, forward_origin={"type": "channel"})
+    x_text = "Новый инструмент для персональных агентов."
+    image_text = "Photon\nНовый инструмент для персональных агентов."
+    if origin == "photo":
+        image_text += "\n" + project_url
+    else:
+        x_text += "\n" + "\n".join(
+            f"https://x.com/i/status/{number}"
+            for number in (213060000000000002, 213060000000000003, 213060000000000004)
+        ) + "\n" + project_url
+
+    class ProjectFetch(Fetch):
+        async def fetch(self, url):
+            source = await super().fetch(url)
+            if url == x_url:
+                return {**source, "coverage": "x_post_text", "text": x_text}
+            return {**source, "text": "Agent Inbox даёт агенту телефонный номер."}
+
+    class ChooseLink(ResearchModel):
+        async def generate(self, request):
+            assert not request.get("tools")
+            data = json.loads(request["input"])
+            candidate = {"id": 1, "url": project_url, "origin": origin}
+            choices = data.get("candidate_links", [])
+            return ModelResult(text=json.dumps({
+                "mode": "read", "public_question": "",
+                **({"link_id": candidate["id"]} if candidate in choices else {}),
+            }))
+
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = ForwardRelationModel("together", ModelResult(text="У агента будет номер."))
+        fetch = ProjectFetch()
+        vision = VisionModel()
+        vision.result = ModelResult(text=json.dumps({
+            "observations": "Скриншот обсуждения", "visible_text": image_text,
+            "interpretation": "", "uncertainty": "",
+        }))
+        dialogue = DialogueEngine(store, model)
+        dialogue.photos = photos = PhotoEngine(store, vision, tmp_path)
+        dialogue.research = research = ResearchEngine(store, ChooseLink(), fetch)
+        if delivery == "adjacent":
+            await store.ingest("999", "zarya_test", [event(2, text=question, date=date), post])
+            await choose_forward_relation(dialogue)
+            assert await dialogue.claim("999") == {"skip": True}
+            await analyze(photos, PhotoTransport())
+            question_id = 2
+        else:
+            await store.ingest("999", "zarya_test", [post])
+            await analyze(photos, PhotoTransport())
+            await answer(dialogue, research, 3)
+            model.calls.clear()
+            fetch.calls.clear()
+            await store.ingest("999", "zarya_test", [
+                event(4, text=question, date=date, reply_to_message=post["message"]),
+            ])
+            question_id = 4
+        assert await dialogue.claim("999") == {"skip": True}
+        lookup = await research.claim("999")
+        await research.execute(lookup)
+        assert fetch.calls == [x_url, project_url]
+        work = await answer(dialogue, research, question_id)
+        request = json.loads(work["request"]["input"])
+        assert len(model.calls) == 1
+        assert "телефонный номер" in request["research"]["sources"][1]["text"]
+        assert await store.db.all(
+            "SELECT json_extract(payload, '$.reply_id') FROM outbox WHERE job_id=?",
+            (work["job_id"],),
+        ) == [(question_id,)]
+
+
+@pytest.mark.parametrize(
+    "operation", ["reuse", "refresh", "search", "offline", "expired", "expired_during_fetch"],
+)
+async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path, operation):
+    from zarya import reply_research
+    from zarya.research_logic import purge
+
+    x_url = "https://x.com/i/status/213060000000000001"
+    project = "https://example.net/agents"
+    excerpt = "Agent Inbox подключает агентов к SMS. RETAINED_DETAIL_TEST."
+
+    class ProjectFetch(Fetch):
+        refreshed = False
+
+        async def fetch(self, url):
+            source = await super().fetch(url)
+            if url == x_url:
+                return {**source, "coverage": "x_post_text", "text": f"Agent Inbox: {project}"}
+            if operation == "expired_during_fetch" and self.refreshed:
+                async with store.db.transaction() as conn:
+                    await purge(conn, "id=?", (first["snapshot"]["research_id"],))
+            return {
+                **source, "coverage": "metadata_only",
+                "text": "Agent Inbox теперь поддерживает звонки." if self.refreshed else excerpt,
+                "title": "Agent Inbox",
+            }
+
+    class Choose(ResearchModel):
+        def __init__(self):
+            super().__init__()
+            self.selection = operation
+            self.retained = []
+
+        async def generate(self, request):
+            if request.get("tools"):
+                return await super().generate(request)
+            data = json.loads(request["input"])
+            retained = data.get("retained_sources")
+            if retained is not None:
+                assert data["previous_answer"] == "Agent Inbox работает с SMS."
+                choice = self.selection
+                self.retained.append(retained)
+                target = next(source for source in retained if source["url"] == project)
+                if choice == "expired":
+                    async with store.db.transaction() as conn:
+                        await purge(conn, "id=?", (first["snapshot"]["research_id"],))
+                decision = {
+                    "mode": "search" if choice in {"search", "expired_during_fetch"} else "read",
+                    "public_question": "Какие каналы поддерживает Agent Inbox сегодня?"
+                    if choice in {"search", "expired_during_fetch"} else "",
+                    "link_id": target["id"]
+                    if choice in {"refresh", "expired", "expired_during_fetch"} else None,
+                }
+            else:
+                decision = {"mode": "read", "public_question": "", "link_id": 1}
+            return ModelResult(text=json.dumps(decision))
+
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = ForwardRelationModel("together", ModelResult(text="Agent Inbox работает с SMS."))
+        fetch, choose = ProjectFetch(), Choose()
+        dialogue = DialogueEngine(store, model)
+        dialogue.research = research = ResearchEngine(store, choose, fetch)
+        date = int(time.time())
+        await store.ingest("999", "zarya_test", [
+            event(2, text="Заря, что там по ссылке?", date=date),
+            event(3, text=x_url, date=date, forward_origin={"type": "channel"}),
+        ])
+        first = await answer(dialogue, research, 2)
+        assert fetch.calls == [x_url, project]
+        await deliver(store, first, 4)
+        fetch.calls.clear()
+        fetch.refreshed = True
+        question = {
+            "reuse": "А что она делает?",
+            "refresh": "Открой сайт ещё раз и скажи, что она делает.",
+            "search": "А какие каналы поддерживает сейчас? Проверь.",
+            "offline": "Без интернета скажи, что она делает.",
+            "expired": "Перечитай сайт, что там нового?",
+            "expired_during_fetch": "Открой сайт и проверь, какие каналы сейчас поддерживаются.",
+        }[operation]
+        await store.ingest("999", "zarya_test", [
+            event(5, text=question, reply_to_message={"message_id": 4, "from": {"id": 999}}),
+        ])
+        if operation in {"expired", "expired_during_fetch"}:
+            assert await dialogue.claim("999") == {"skip": True}
+            lookup = await research.claim("999")
+            assert lookup
+            await research.execute(lookup)
+            assert await dialogue.claim("999") is None
+            assert fetch.calls == ([project] if operation == "expired_during_fetch" else [])
+            assert not choose.calls and len(model.calls) == 1
+            ((state, sources),) = await store.db.all(
+                "SELECT state,sources FROM research_runs WHERE id=?", (lookup["id"],),
+            )
+            assert (state, sources) == ("cancelled", "[]")
+            return
+        follow = await answer(dialogue, research, 5)
+        body = json.loads(follow["request"]["input"])
+        assert fetch.calls == ([project] if operation == "refresh" else [])
+        if operation != "offline":
+            (provided,) = choose.retained
+            assert any(s["excerpt"] == excerpt and s["coverage"] == "metadata_only"
+                       for s in provided)
+        else:
+            assert not choose.retained
+        if operation == "search":
+            (search,) = choose.calls
+            assert search["max_tool_calls"] == 3
+            assert "RETAINED_DETAIL_TEST" not in search["input"]
+        else:
+            assert not choose.calls
+        if operation == "refresh":
+            refreshed_source = body["research"]["sources"][0]
+            assert refreshed_source["text"] == "Agent Inbox теперь поддерживает звонки."
+            assert all(s["url"] != project for s in body["assistant_reply"]["research"])
+            assert "повторном открытии для текущего вопроса" in follow["request"]["instructions"]
+            await deliver(store, follow, 6)
+            async with store.db.transaction() as conn:
+                async with conn.execute("SELECT id FROM outbox WHERE message_id=6") as cursor:
+                    (sent_id,) = await cursor.fetchone()
+                inherited = await reply_research.load(
+                    conn, "999", "42", follow["access_version"],
+                    {"run_id": follow["run_id"], "outbox_id": sent_id},
+                )
+                assert inherited
+                assert {s["url"]: s["excerpt"] for s in inherited[1]} == {
+                    x_url: f"Agent Inbox: {project}",
+                    project: "Agent Inbox теперь поддерживает звонки.",
+                }
+            choose.selection = "reuse"
+            for question_id in (7, 9):
+                await store.ingest("999", "zarya_test", [
+                    event(question_id, text="А что именно поддерживает?", reply_to_message={
+                        "message_id": question_id - 1, "from": {"id": 999},
+                    }),
+                ])
+                later = await answer(dialogue, research, question_id)
+                later_evidence = later["snapshot"]["reply_evidence"]
+                current = next(source for source in later_evidence if source["url"] == project)
+                assert current["excerpt"] == "Agent Inbox теперь поддерживает звонки."
+                await deliver(store, later, question_id + 1)
+            assert fetch.calls == [project]
+            async with store.db.transaction() as conn:
+                await purge(conn, "id=?", (first["snapshot"]["research_id"],))
+                erased = await research.context(conn, follow["snapshot"]["research_id"])
+                assert erased["state"] == "cancelled" and not erased["sources"]
+        if operation in {"reuse", "offline"}:
+            assert any(s["excerpt"] == excerpt for s in body["assistant_reply"]["research"])
+            assert follow["snapshot"]["reply_research_ids"] == [first["snapshot"]["research_id"]]
+        if operation == "reuse":
+            await deliver(store, follow, 6)
+            await store.ingest("999", "zarya_test", [
+                event(7, text="А с SMS работает?", reply_to_message={
+                    "message_id": 6, "from": {"id": 999},
+                }),
+            ])
+            later = await answer(dialogue, research, 7)
+            assert later["snapshot"]["reply_research_ids"] == [first["snapshot"]["research_id"]]
+            recorded = await dialogue.replay(later["run_id"], "recorded")
+            assert recorded["response"]
+            assert not fetch.calls and len(choose.retained) == 2
+            async with store.db.transaction() as conn:
+                await purge(conn, "id=?", (first["snapshot"]["research_id"],))
+            assert (await dialogue.details(later["run_id"]))["snapshot"]["invalidated"]
+            assert (await dialogue.details(recorded["id"]))["snapshot"]["invalidated"]
+
+
 @pytest.mark.parametrize("scenario", ["alone", "comment", "same_poll_comment", "reply"])
 async def test_rich_forward_supplies_the_exact_post_and_separate_question(tmp_path, scenario):
     async with store_at(tmp_path) as store:

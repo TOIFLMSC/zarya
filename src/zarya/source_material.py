@@ -222,16 +222,21 @@ def describe(message: dict[str, Any]) -> dict[str, Any]:
 
 
 async def accepted(
-    conn: aiosqlite.Connection, bot: str, chat: str, grant: int, message_id: int
+    conn: aiosqlite.Connection, bot: str, chat: str, grant: int, message_id: int,
+    *,
+    read: MemoryRead | None = None,
 ) -> tuple[int, dict[str, Any]] | None:
-    target = await one(
+    lookup = read.one if read else one
+    target = await lookup(
         conn,
-        "SELECT e.id,e.payload FROM research_messages m JOIN events e ON e.id=m.event_id "
+        "SELECT e.id,e.payload,CAST(strftime('%s',e.received_at) AS REAL) "
+        "FROM research_messages m JOIN events e ON e.id=m.event_id "
         "WHERE m.bot_id=? AND m.chat_id=? AND m.message_id=? AND m.access_version=? "
-        "AND e.disposition='accepted' AND CAST(strftime('%s',e.received_at) AS REAL)>=?",
-        (bot, chat, message_id, grant, time.time() - 90 * 86400),
+        "AND e.disposition='accepted'",
+        (bot, chat, message_id, grant),
     )
-    if not target:
+    cutoff = time.time() - 90 * 86400
+    if not target or target[2] is None or target[2] < cutoff:
         target = await one(
             conn,
             "SELECT e.id,e.payload FROM events e JOIN recent_messages r ON r.event_id=e.id "
@@ -239,7 +244,7 @@ async def accepted(
             "AND r.message_id=? AND r.role='user' AND e.disposition='accepted' "
             "AND CAST(strftime('%s',e.received_at) AS REAL)>=? "
             "AND EXISTS (SELECT 1 FROM jobs j WHERE j.event_id=e.id AND j.access_version=?)",
-            (bot, chat, message_id, time.time() - 90 * 86400, grant),
+            (bot, chat, message_id, cutoff, grant),
         )
         if target and target[1] != "{}":
             # Read projections can validate retained legacy replies without repairing metadata.
@@ -283,7 +288,7 @@ async def valid(
         ):
             return False
     for ref in manifest:
-        current = await accepted(conn, bot, chat, grant, ref["message_id"])
+        current = await accepted(conn, bot, chat, grant, ref["message_id"], read=read)
         if not current or current[0] != ref["event_id"]:
             return False
     return True

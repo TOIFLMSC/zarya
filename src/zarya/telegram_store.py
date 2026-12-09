@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from typing import Any
 
@@ -401,11 +402,21 @@ class TelegramStore:
         username: str,
         updates: list[dict[str, Any]],
         vpn: VpnBridge | None = None,
+        *,
+        measured: dict[str, float] | None = None,
     ) -> list[tuple[str, str]]:
         answers: list[tuple[str, str]] = []
         if not updates:
             return answers
-        async with self.gate, self.db.transaction() as conn:
+        started = time.perf_counter()
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(self.gate)
+            gate_acquired = time.perf_counter()
+            conn = await stack.enter_async_context(self.db.transaction())
+            transaction_started = time.perf_counter()
+            if measured is not None:
+                measured["gate_wait_ms"] = (gate_acquired - started) * 1000
+                measured["writer_wait_ms"] = (transaction_started - gate_acquired) * 1000
             for update in updates:
                 update_id = int(update["update_id"])
                 cursor = await conn.execute(
@@ -414,6 +425,8 @@ class TelegramStore:
                     "VALUES (?,?,'{}',?,'ignored')",
                     (bot_id, update_id, stamp()),
                 )
+                if measured is not None and "event_write_ms" not in measured:
+                    measured["event_write_ms"] = (time.perf_counter() - transaction_started) * 1000
                 if cursor.rowcount != 1:
                     continue
                 query = update.get("callback_query")
@@ -944,6 +957,10 @@ class TelegramStore:
                 "next_offset=excluded.next_offset,last_received=excluded.last_received",
                 (bot_id, max(int(item["update_id"]) for item in updates) + 1, time.time()),
             )
+            committing = time.perf_counter()
+        if measured is not None:
+            measured["transaction_ms"] = (committing - transaction_started) * 1000
+            measured["commit_ms"] = (time.perf_counter() - committing) * 1000
         return answers
 
     async def process_one(self, bot_id: str) -> bool:

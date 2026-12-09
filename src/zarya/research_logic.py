@@ -1,6 +1,7 @@
 """Untrusted research inputs, revision fences and evidence references."""
 
 import ipaddress
+import json
 import re
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -137,8 +138,18 @@ def wants_search(question: str) -> bool:
 
 async def purge(conn: aiosqlite.Connection, where: str, args: tuple[object, ...]) -> None:
     """Erase artifacts and their dependent answers, preserving accounting only."""
-    ids = "SELECT id FROM research_runs WHERE " + where
-    jobs = "SELECT job_id FROM research_runs WHERE " + where
+    async with conn.execute(
+        "WITH RECURSIVE affected(id) AS (SELECT id FROM research_runs WHERE " + where
+        + " UNION SELECT d.research_id FROM research_reply_dependencies d "
+        "JOIN affected a ON a.id=d.source_id) SELECT id FROM affected",
+        args,
+    ) as cursor:
+        affected = [identifier for (identifier,) in await cursor.fetchall()]
+    if not affected:
+        return
+    args = (json.dumps(affected),)
+    ids = "SELECT value FROM json_each(?)"
+    jobs = "SELECT job_id FROM research_runs WHERE id IN (" + ids + ")"
     runs = (
         "SELECT id FROM dialogue_runs WHERE json_extract(snapshot,'$.research_id') IN (" + ids + ")"
     )
@@ -185,7 +196,7 @@ async def purge(conn: aiosqlite.Connection, where: str, args: tuple[object, ...]
     await conn.execute(
         "UPDATE research_runs SET "
         "question='',public_question=NULL,material='',manifest='[]',sources='[]',result=NULL,actions"
-        "='[]',state='cancelled',error_code='source_changed' WHERE " + where,
+        "='[]',state='cancelled',error_code='source_changed' WHERE id IN (" + ids + ")",
         args,
     )
     from zarya.participant_provenance import cascade_invalid

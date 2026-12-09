@@ -21,7 +21,8 @@ class MemoryRead:
         self.closed = False
         self.changes = conn.total_changes
         self.transaction = getattr(conn, "_zarya_transaction", None)
-        self.rows: OrderedDict[tuple[str, tuple[Any, ...]], Any] = OrderedDict()
+        self.rows: OrderedDict[tuple[str, tuple[Any, ...], bool], Any] = OrderedDict()
+        self.cached_rows = 0
 
     def __enter__(self) -> "MemoryRead":
         if self.active or self.closed:
@@ -30,39 +31,64 @@ class MemoryRead:
         return self
 
     def __exit__(self, *args: Any) -> None:
-        self.rows.clear()
+        self.clear()
         self.active, self.closed = False, True
+
+    def clear(self) -> None:
+        self.rows.clear()
+        self.cached_rows = 0
 
     def usable(self, conn: aiosqlite.Connection) -> bool:
         if conn is not self.conn or not self.active or self.closed:
             raise ValueError("read_scope_mismatch")
         transaction = getattr(conn, "_zarya_transaction", None)
         if not conn.in_transaction or transaction is not self.transaction:
-            self.rows.clear()
+            self.clear()
             self.enabled = False
         if self.changes != conn.total_changes:
-            self.rows.clear()
+            self.clear()
             self.changes = conn.total_changes
         return self.enabled
 
-    def remember(self, key: tuple[str, tuple[Any, ...]], value: Any) -> None:
+    def remember(self, key: tuple[str, tuple[Any, ...], bool], value: Any) -> None:
+        if key in self.rows:
+            previous = self.rows.pop(key)
+            self.cached_rows -= max(1, len(previous)) if key[2] else 1
         self.rows[key] = value
-        self.rows.move_to_end(key)
-        while len(self.rows) > MAX_ROWS:
-            self.rows.popitem(last=False)
+        self.cached_rows += max(1, len(value)) if key[2] else 1
+        while self.cached_rows > MAX_ROWS:
+            old, evicted = self.rows.popitem(last=False)
+            self.cached_rows -= max(1, len(evicted)) if old[2] else 1
 
     async def one(
         self, conn: aiosqlite.Connection, sql: str, args: tuple[Any, ...], *, cache: bool = True
     ) -> Any:
+        return await self._query(conn, sql, args, all_rows=False, cache=cache)
+
+    async def all(
+        self, conn: aiosqlite.Connection, sql: str, args: tuple[Any, ...]
+    ) -> list[Any]:
+        result = await self._query(conn, sql, args, all_rows=True, cache=True)
+        return list(result)
+
+    async def _query(
+        self,
+        conn: aiosqlite.Connection,
+        sql: str,
+        args: tuple[Any, ...],
+        *,
+        all_rows: bool,
+        cache: bool,
+    ) -> Any:
         # Float arguments in these guards are live retention cutoffs. Never cache them.
         cache = self.usable(conn) and cache and not any(isinstance(arg, float) for arg in args)
-        key = (sql, args)
+        key = (sql, args, all_rows)
         if cache and key in self.rows:
             self.rows.move_to_end(key)
             return self.rows[key]
         async with conn.execute(sql, args) as cursor:
-            result = await cursor.fetchone()
-        if cache:
+            result: Any = list(await cursor.fetchall()) if all_rows else await cursor.fetchone()
+        if cache and (not all_rows or len(result) <= BATCH_SIZE):
             self.remember(key, result)
         return result
 
@@ -81,7 +107,7 @@ class MemoryRead:
         for args in arguments:
             if type(args[id_slot]) is not int or any(isinstance(arg, float) for arg in args):
                 continue
-            if (sql, args) not in self.rows:
+            if (sql, args, False) not in self.rows:
                 scope = args[:id_slot] + args[id_slot + 1 :]
                 groups.setdefault(scope, {})[args[id_slot]] = args
         for values in groups.values():
@@ -99,4 +125,4 @@ class MemoryRead:
                 async with conn.execute(batched, params) as cursor:
                     found = {row[0]: row[1:] for row in await cursor.fetchall()}
                 for ident in chunk:
-                    self.remember((sql, values[ident]), found.get(ident))
+                    self.remember((sql, values[ident], False), found.get(ident))

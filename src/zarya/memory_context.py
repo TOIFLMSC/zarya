@@ -114,15 +114,15 @@ async def valid_dependencies(
         for ref in deps["runs"]:
             sent = await read.one(
                 conn,
-                "SELECT r.snapshot FROM dialogue_runs r JOIN outbox o ON o.job_id=r.job_id "
+                "SELECT r.snapshot,m.received_at FROM dialogue_runs r "
+                "JOIN outbox o ON o.job_id=r.job_id "
                 "JOIN recent_messages m ON m.bot_id=o.bot_id AND m.chat_id=o.chat_id "
                 "AND m.message_id=o.message_id WHERE r.id=? AND o.id=? AND o.bot_id=? "
                 "AND o.chat_id=? AND o.access_version=? AND o.state='sent' AND r.state='completed' "
-                "AND r.mode='live' AND m.role='assistant' AND m.received_at>?",
-                (ref["id"], ref["outbox_id"], bot, chat, grant, time.time() - RETENTION),
-                cache=False,
+                "AND r.mode='live' AND m.role='assistant'",
+                (ref["id"], ref["outbox_id"], bot, chat, grant),
             )
-            if not sent:
+            if not sent or sent[1] is None or sent[1] <= time.time() - RETENTION:
                 return False
             snapshot = json.loads(sent[0])
             if snapshot.get("invalidated") or not await material_valid(

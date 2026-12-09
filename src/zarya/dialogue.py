@@ -5,6 +5,7 @@ import json
 import random
 import time
 from datetime import datetime
+from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 from zarya import (
@@ -423,6 +424,10 @@ class DialogueEngine:
                         assistant_reply["research"] = inherited_research[1]
             reply_attribution = bool(inherited_research and intent and intent.get("attribution"))
             reply_only = reply_only or reply_attribution
+            research_reply = (
+                {"proof": assistant_proof, "ids": inherited_research[0]}
+                if assistant_proof and inherited_research else None
+            )
             behavior_state = None
             if (should_answer or trigger == "ambient") and not (
                 payload.get("service_reply") or current_messages or digest
@@ -693,7 +698,8 @@ class DialogueEngine:
                 }
                 if self.photos and settings.photo_enabled:
                     await self.photos.enrich(
-                        conn, bot_id, chat_id, access_version, research_material["messages"]
+                        conn, bot_id, chat_id, access_version, research_material["messages"],
+                        include_visible_text=True,
                     )
                 if self.media and settings.media_enabled:
                     await self.media.enrich(
@@ -732,9 +738,37 @@ class DialogueEngine:
                     settings_row[0],
                     research_material,
                     bound_post=bound_post,
+                    research_reply=(
+                        research_reply
+                        if inherited_research and reply_research.covers(
+                            inherited_research[1], research_material["messages"],
+                        )
+                        else None
+                    ),
                 )
                 if waiting:
                     return {"skip": True}
+                if research_context and research_context["mode"] == "reuse":
+                    if (
+                        not inherited_research or not assistant_reply
+                        or research_reply != payload.get("research_reply")
+                    ):
+                        await conn.execute(
+                            "UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,),
+                        )
+                        return {"skip": True}
+                    ids, evidence = inherited_research
+                    compact = reply_research.compact(evidence)
+                    inherited_research = ids, compact
+                    assistant_reply["research"] = compact
+                    research_context = None
+                elif research_context and inherited_research and assistant_reply:
+                    ids, evidence = inherited_research
+                    evidence = reply_research.without_refreshed(
+                        evidence, research_context["sources"],
+                    )
+                    inherited_research = (ids, evidence) if evidence else None
+                    assistant_reply["research"] = evidence
             from zarya.participant_context import select as select_participant
             from zarya.participant_context import topic_history
 
@@ -1079,6 +1113,7 @@ class DialogueEngine:
                 snapshot["reply_research_ids"], snapshot["reply_evidence"] = inherited_research
                 snapshot["reply_citations_blocked"] = bool(
                     NO_SOURCE_LINKS.search(speaker_text(message, limit=None))
+                    or payload.get("research_reply") and not show_sources
                 )
             cursor = await conn.execute(
                 "INSERT INTO dialogue_runs(job_id,bot_id,chat_id,thread_id,"
@@ -1535,7 +1570,7 @@ class DialogueEngine:
         return True
 
     async def save_budget(self, work: dict[str, Any], budget: dict[str, Any]) -> bool:
-        async with self.store.gate, self.db.transaction() as conn:
+        async with timings.preparing(work, self.db.transaction(), self.store.gate) as conn:
             if not await self.request_current(conn, work):
                 return False
             work["snapshot"]["context_budget"] = budget
@@ -1574,10 +1609,12 @@ class DialogueEngine:
             )
 
     async def preflight(self, work: dict[str, Any], request: dict[str, Any]) -> str | None:
+        local_start = perf_counter()
         budget = context_budget.inspect(
             request,
             expected_images=len(work["snapshot"].get("photo_refs", [])) if self.photos else 0,
         )
+        timings.add_duration(work.setdefault("timings", {}), "prepare_local_ms", local_start)
         budget["stage"] = "final"
         if not await self.save_budget(work, budget):
             return "context_changed"
@@ -1666,14 +1703,14 @@ class DialogueEngine:
         try:
             from zarya.memory_context import valid_snapshot
 
-            async with self.store.gate, self.db.transaction() as conn:
+            async with timings.preparing(work, self.db.transaction(), self.store.gate) as conn:
                 context_current = await valid_snapshot(conn, work["bot_id"], work["snapshot"])
             if not context_current:
                 capture()
                 await self.finish(work, ModelResult(state="cancelled", error="context_changed"), 0)
                 return
             if work["snapshot"].get("behavior") and work.get("mode", "live") == "live":
-                async with self.db.transaction() as conn:
+                async with timings.preparing(work, self.db.transaction()) as conn:
                     current_behavior = await behavior.valid(
                         conn, work["bot_id"], work["chat_id"], work["snapshot"]["behavior"]
                     )
@@ -1683,7 +1720,7 @@ class DialogueEngine:
                         work, ModelResult(state="cancelled", error="behavior_changed"), 0
                     )
                     return
-            async with self.db.transaction() as conn:
+            async with timings.preparing(work, self.db.transaction()) as conn:
                 if not await media_refs_valid(
                     conn, work["snapshot"].get("media_refs", [])
                 ) or not await avatar_valid(conn, work["snapshot"].get("avatar_id")):
@@ -1695,7 +1732,7 @@ class DialogueEngine:
                 await self.finish(work, ModelResult(state="cancelled", error="media_changed"), 0)
                 return
             if work["snapshot"].get("source_manifest"):
-                async with self.store.gate, self.db.transaction() as conn:
+                async with timings.preparing(work, self.db.transaction(), self.store.gate) as conn:
                     current_source = await source_valid(
                         conn,
                         work["bot_id"],
@@ -1712,7 +1749,7 @@ class DialogueEngine:
             request = work["request"]
             can_lookup = False
             if work.get("allow_reply_lookup") and self.research:
-                async with self.store.gate, self.db.transaction() as conn:
+                async with timings.preparing(work, self.db.transaction(), self.store.gate) as conn:
                     settings = await row(conn, "SELECT document FROM settings WHERE id=1", ())
                     can_lookup = (
                         Settings.model_validate_json(settings[0]).research_enabled
@@ -1723,7 +1760,9 @@ class DialogueEngine:
                 if enriched is not request:
                     request = work["request"] = work["snapshot"]["request"] = enriched
                     document = json.dumps(enriched, ensure_ascii=False)
-                    async with self.store.gate, self.db.transaction() as conn:
+                    async with timings.preparing(
+                        work, self.db.transaction(), self.store.gate,
+                    ) as conn:
                         if await self.request_current(conn, work):
                             await conn.execute(
                                 "UPDATE dialogue_runs SET "
@@ -1734,10 +1773,12 @@ class DialogueEngine:
                                 "UPDATE model_calls SET request_json=? WHERE run_id=?",
                                 (document, work["run_id"]),
                             )
+            local_start = perf_counter()
             refs = work.get("snapshot", {}).get("photo_refs", [])
             if self.photos and refs:
                 request = await self.photos.attach(request, refs)
             request = context_budget.pack(request)
+            timings.add_duration(measured, "prepare_local_ms", local_start)
             error = await self.preflight(work, request)
             if error:
                 capture()
