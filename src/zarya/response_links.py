@@ -129,25 +129,39 @@ def requested(snapshot: dict[str, Any]) -> bool:
     )
 
 
+def _url_and_punctuation(url: str) -> tuple[str, str]:
+    """Separate sentence punctuation consumed by a URL match."""
+    end = len(url)
+    opening = {")": "(", "]": "[", "}": "{"}
+    while end:
+        last = url[end - 1]
+        if last in '.,!?;:»”"' or (
+            last in opening and url.count(last, 0, end) > url.count(opening[last], 0, end)
+        ):
+            end -= 1
+        else:
+            break
+    return url[:end], url[end:]
+
+
 def without_links(text: str) -> str:
-    """Keep prose and Markdown labels; strip source targets and citation markers."""
+    """Strip addresses and citations while reading domains in prose as names."""
     text = re.sub(r"\[([^\]\n]+)\]\(\s*<?[^\s)]+>?\s*\)", r"\1", text)
     text = re.sub(r"<a\b[^>]*href=[^>]*>(.*?)</a>", r"\1", text, flags=re.IGNORECASE)
     text = re.sub(r"\[S\d+\]", "", text)
 
     def remove_url(match: re.Match[str]) -> str:
-        url, suffix = match.group(), ""
+        url = match[0]
         if not is_link_target(url):
             return url
-        while url:
-            last = url[-1]
-            if last in ".,!?;:" or (
-                last in ")]}" and url.count(last) > url.count({")": "(", "]": "[", "}": "{"}[last])
-            ):
-                suffix = last + suffix
-                url = url[:-1]
-            else:
-                break
+        url, suffix = _url_and_punctuation(url)
+        if not re.search(r"[:/?#]", url):
+            before, after = match.string[:match.start()], match.string[match.end():]
+            delimiters = {"«": "»", "“": "”", '"': '"', "'": "'", "`": "`", "*": "*"}
+            quoted = bool(before and after and delimiters.get(before[-1]) == after[0])
+            prose = before.rsplit("\n", 1)[-1] + after.split("\n", 1)[0]
+            if quoted or re.search(r"[^\W\d_]", URL_TARGET.sub("", prose)):
+                return url + suffix
         return suffix
 
     text = URL_TARGET.sub(remove_url, text)
@@ -155,6 +169,20 @@ def without_links(text: str) -> str:
     text = re.sub(r"(?<=\S)[ \t]{2,}", " ", text)
     text = re.sub(r" +([.,!?;:])", r"\1", text)
     return text.strip()
+
+
+def domain_name_entities(text: str) -> list[dict[str, str | int]]:
+    """Keep prose domains literal in Telegram after filtering unwanted links."""
+    entities: list[dict[str, str | int]] = []
+    for match in URL_TARGET.finditer(text):
+        domain, _ = _url_and_punctuation(match[0])
+        if not re.search(r"[:/?#]", domain) and is_link_target(domain):
+            entities.append({
+                "type": "code",
+                "offset": len(text[:match.start()].encode("utf-16-le")) // 2,
+                "length": len(domain.encode("utf-16-le")) // 2,
+            })
+    return entities
 
 
 def display_text(text: str, snapshot: dict[str, Any]) -> str:
@@ -183,4 +211,7 @@ def source_policy(show: bool, prompts: PromptBundle = DEFAULT_PROMPTS) -> str:
                 "Недоступность исходной новости не отменяет подтверждённый первоисточник. "
             )
         )
-    return research_status + prompts.text("links.not_requested")
+    return research_status + prompts.text("links.not_requested") + (
+        "Если имя сайта само часть шутки или объяснения, напиши домен в исходном виде, "
+        "например example.org, без протокола, пути и Markdown-разметки. "
+    )

@@ -164,6 +164,61 @@ def test_link_opt_out_at_end_of_long_message_remains_visible():
     assert not message_requests_permalink({"text": text})
 
 
+def test_domain_used_as_a_name_survives_without_a_clickable_link():
+    sources = [{
+        "id": 1, "url": "https://photon.codes/", "requested_url": "https://dudu.wtf/",
+        "coverage": "metadata_only",
+    }]
+    assert evidence_text(
+        "Сайт dudu.wtf назвали как Dudu. [S1] Подробнее https://dudu.wtf/private.",
+        sources, show_links=False,
+    ) == "Сайт dudu.wtf назвали как Dudu. Подробнее."
+    assert without_links("Название «dudu.wtf» обыгрывает ник Dudu.") == (
+        "Название «dudu.wtf» обыгрывает ник Dudu."
+    )
+    assert without_links("Сайт dudu.wtf назвали как Dudu.") == (
+        "Сайт dudu.wtf назвали как Dudu."
+    )
+    assert without_links("Ссылки:\nhttps://dudu.wtf dudu.wtf\n") == "Ссылки:"
+    assert without_links("Название в адресе example.org/path?token=key.") == "Название в адресе."
+    assert evidence_text("[S1]", sources, show_links=False) == ""
+
+
+@pytest.mark.parametrize("ask", [False, True])
+@pytest.mark.parametrize(
+    "expected,offset",
+    [
+        ("🙂 Сайт dudu.wtf повторяет ник dudu.", 8),
+        ("🙂 Как вам dudu.wtf?!", 11),
+        ("🙂 Как вам «dudu.wtf?»", 12),
+    ],
+)
+async def test_telegram_preserves_domain_spelling_in_answer(tmp_path, ask, expected, offset):
+    class Transport(FakeTransport):
+        async def send(self, chat_id, text, thread_id, reply_id=None, *, entities=None):
+            self.entities = entities
+            return await super().send(chat_id, text, thread_id, reply_id)
+
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        url = " https://dudu.wtf/about"
+        dialogue = DialogueEngine(store, FakeModel(ModelResult(text=expected + url)))
+        question = "В чём прикол?" + (" Скинь ссылку." if ask else "")
+        await store.ingest("999", "zarya_test", [event(2, text=question)])
+        await run_one(dialogue)
+        async with store.db.transaction() as conn:
+            await conn.execute("UPDATE outbox SET next_attempt=0")
+        transport = Transport()
+        runtime = TelegramRuntime(store, transport=transport, dialogue=dialogue)
+
+        await runtime.deliver_one("999")
+
+        assert [item[1] for item in transport.sent] == [expected + (url if ask else "")]
+        assert transport.entities == (
+            None if ask else [{"type": "code", "offset": offset, "length": 8}]
+        )
+
+
 @pytest.mark.parametrize("ask", [False, True])
 async def test_factcheck_links_optional_but_evidence_remains_in_ui_and_replays(tmp_path, ask):
     async with store_at(tmp_path) as store:

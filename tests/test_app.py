@@ -39,6 +39,19 @@ async def setup(client, path):
     return token, response
 
 
+async def test_gpt_62_sol_is_saved_for_dialogue_on_low(tmp_path):
+    async with running(tmp_path) as (_, client):
+        await setup(client, tmp_path)
+        original = (await client.get("/api/settings")).json()
+        settings = {**original["settings"], "model": "gpt-6.2-sol", "reasoning": "low"}
+        saved = await client.put(
+            "/api/settings", json={"expected_version": original["version"], "settings": settings},
+        )
+        assert saved.status_code == 200, saved.text
+        actual = (await client.get("/api/settings")).json()
+        assert actual["settings"] == settings
+
+
 async def test_setup_and_settings_persist_but_sessions_do_not(tmp_path):
     async with running(tmp_path) as (app, client):
         assert (await client.get("/healthz")).json() == {"status": "ok"}

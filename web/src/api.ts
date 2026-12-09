@@ -6,7 +6,7 @@ export type Settings = {
   persona: string;
   tone: "balanced" | "warm" | "reserved";
   dialogue_enabled: boolean;
-  model: "gpt-6-luna" | "gpt-6.1-sol";
+  model: "gpt-6-luna" | "gpt-6.1-sol" | "gpt-6.2-sol";
   reasoning: "low" | "medium" | "high";
   max_output_tokens: number;
   photo_enabled: boolean;

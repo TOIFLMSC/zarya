@@ -13,6 +13,7 @@ WEB_SEARCH_TIMEOUT = 120.0
 RATES = {
     "gpt-6-luna": (0.10, 0.01, 0.125, 0.50),
     "gpt-6.1-sol": (2.0, 0.10, 2.50, 10.0),
+    "gpt-6.2-sol": (2.0, 0.10, 2.50, 10.0),
 }
 LIMIT_NOTICES = {
     "insufficient_quota": "Сейчас не могу ответить. Квота OpenAI для Зари исчерпана.",
@@ -34,6 +35,8 @@ def pricing_model(model: str) -> str | None:
 
 def pricing_profile(model: str) -> str | None:
     name = pricing_model(model)
+    if name == "gpt-6.2-sol":
+        return "sol-6.2-standard-2026-12-10"
     return f"{name.rsplit('-', 1)[-1]}-standard-2026-10-07" if name else None
 
 

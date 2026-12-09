@@ -9,7 +9,9 @@ PROFILE_VERSION = "openai-docs-2026-10-13"
 PROFILES = {
     "gpt-6-luna": (1_050_000, 128_000),
     "gpt-6.1-sol": (1_050_000, 128_000),
+    "gpt-6.2-sol": (1_050_000, 128_000),
 }
+INPUT_LIMITS = {"gpt-6.2-sol": 922_000}
 MARGIN = 8192
 # Engineering allowance, not a documented image tokenizer or certified upper bound.
 IMAGE_ALLOWANCE = 131072
@@ -159,7 +161,10 @@ def inspect(request: dict[str, Any], *, expected_images: int = 0) -> dict[str, A
     estimate = sum(s["estimate"] for s in sections) + 2048 + len(texts) * 64
     profile = PROFILES.get(request["model"])
     output = request.get("max_output_tokens", 0)
-    available = profile[0] - output - MARGIN if profile and type(output) is int else None
+    available = (
+        min(profile[0] - output, INPUT_LIMITS.get(request["model"], profile[0])) - MARGIN
+        if profile and type(output) is int else None
+    )
     excluded = []
     if expected_images > images:
         excluded.append(
@@ -175,7 +180,7 @@ def inspect(request: dict[str, Any], *, expected_images: int = 0) -> dict[str, A
         state = "fits_estimate"
     return dict(
         version=1,
-        profile=PROFILE_VERSION,
+        profile="openai-docs-2026-12-10" if request["model"] in INPUT_LIMITS else PROFILE_VERSION,
         model=request["model"],
         profile_source=SOURCE + request["model"] if profile else None,
         context_limit=profile[0] if profile else None,

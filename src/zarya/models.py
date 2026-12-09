@@ -31,7 +31,7 @@ class Settings(StrictModel):
     )
     tone: Literal["balanced", "warm", "reserved"] = "balanced"
     dialogue_enabled: bool = True
-    model: Literal["gpt-6-luna", "gpt-6.1-sol"] = "gpt-6-luna"
+    model: Literal["gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-sol"] = "gpt-6-luna"
     reasoning: Literal["low", "medium", "high"] = "low"
     max_output_tokens: int = Field(default=2500, ge=1000, le=6000)
     photo_enabled: bool = True
