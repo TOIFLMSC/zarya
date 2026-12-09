@@ -16,11 +16,14 @@ from zarya.openai_adapter import (
     estimate_cost,
     pricing_profile,
 )
+from zarya.research_logic import urls
 from zarya.source_material import FORWARD_QUESTION_WAIT, accepted, album_message_ids, one
 from zarya.source_material import valid as valid_sources
 from zarya.telegram_content import CONTENT_LIMIT, content_text, forwarded
 
 KIND = "forward_relation"
+RECEIVE_GRACE = 12.0
+FRESH_COMMENT = 60.0
 WAIT = (
     "EXISTS (SELECT 1 FROM jobs relation WHERE relation.id="
     "json_extract(j.payload,'$.forward_relation_id') "
@@ -44,6 +47,30 @@ POLICY = (
 )
 
 
+def eligible_comment(message: dict[str, Any]) -> bool:
+    text = message.get("text")
+    return (
+        isinstance(text, str)
+        and bool(text.strip())
+        and not text.lstrip().startswith("/")
+        and not forwarded(message)
+        and not explicit_reply(message)
+        and not urls(message, skip_navigation=True)
+    )
+
+
+def wait_until(message: dict[str, Any], received_at: float) -> float | None:
+    sent = message.get("date")
+    # Older backlog entries can still pair within one poll. They don't delay standalone work.
+    if (
+        type(sent) is int
+        and -FORWARD_QUESTION_WAIT <= received_at - sent <= FRESH_COMMENT
+        and eligible_comment(message)
+    ):
+        return received_at + RECEIVE_GRACE
+    return None
+
+
 async def admit(
     conn: aiosqlite.Connection,
     bot: str,
@@ -53,12 +80,11 @@ async def admit(
     post_event: int,
     message: dict[str, Any],
 ) -> None:
-    if not forwarded(message) or explicit_reply(message):
-        return
     sender = str(message.get("from", {}).get("id", ""))
     previous = await one(
         conn,
-        "SELECT m.message_id,m.event_id,j.id,e.payload FROM recent_messages m "
+        "SELECT m.message_id,m.event_id,j.id,e.payload,"
+        "json_extract(j.payload,'$.post_wait_until') FROM recent_messages m "
         "JOIN jobs j ON j.event_id=m.event_id JOIN events e ON e.id=m.event_id "
         "WHERE m.bot_id=? AND m.chat_id=? AND m.thread_id IS ? AND m.message_id=? "
         "AND m.sender_id=? AND m.role='user' AND j.access_version=? AND e.disposition='accepted' "
@@ -74,17 +100,20 @@ async def admit(
     )
     if not previous:
         return
-    comment_mid, comment_event, comment_job, raw = previous
+    comment_mid, comment_event, comment_job, raw, waiting = previous
+    if waiting is not None:
+        # Once the next message has arrived, the relation itself guards both jobs.
+        await conn.execute(
+            "UPDATE jobs SET payload=json_remove(payload,'$.post_wait_until') WHERE id=?",
+            (comment_job,),
+        )
+    if not forwarded(message) or explicit_reply(message):
+        return
     update = json.loads(raw)
     comment = update.get("message") or update.get("edited_message") or {}
     sent, before = message.get("date"), comment.get("date")
-    text = comment.get("text")
     if (
-        not isinstance(text, str)
-        or not text.strip()
-        or text.lstrip().startswith("/")
-        or forwarded(comment)
-        or explicit_reply(comment)
+        not eligible_comment(comment)
         or type(sent) is not int
         or type(before) is not int
         or not 0 <= sent - before <= FORWARD_QUESTION_WAIT
@@ -189,7 +218,7 @@ async def messages(
         if not active or not source or source[0] != ref["event_id"]:
             return None
         current[name] = source[1]
-    return current
+    return current if eligible_comment(current["comment"]) else None
 
 
 async def append_album_text(

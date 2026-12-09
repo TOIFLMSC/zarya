@@ -149,11 +149,19 @@ async def pending_edit(
     elif (
         payload.get("post_wait_until")
         and not explicit_reply(message)
-        and waits_for_forward(message, time.time(), group_address)
+        and (
+            private_forward.eligible_comment(message)
+            if payload["scope"] == "private"
+            else waits_for_forward(message, time.time(), group_address)
+        )
     ):
         binding["post_wait_until"] = payload["post_wait_until"]
     if binding.get("post_source"):
         binding["post_rebound"] = True
+        if payload["scope"] == "private" and (
+            payload.get("post_question") or payload.get("keep_addressed")
+        ):
+            binding["keep_addressed"] = True
         if payload.get("post_members"):
             binding["post_members"] = payload["post_members"]
         if payload.get("forward_album_sources"):
@@ -868,6 +876,9 @@ class TelegramStore:
                         and waits_for_forward(message, now, group_address)
                     ):
                         payload["post_wait_until"] = now + FORWARD_QUESTION_WAIT
+                    if can_pair_post and scope == "private" and trigger == "private":
+                        if (ready_at := private_forward.wait_until(message, now)) is not None:
+                            payload["post_wait_until"] = ready_at
                     if (
                         not batch
                         and not previous_question
