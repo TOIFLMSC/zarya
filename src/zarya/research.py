@@ -26,6 +26,7 @@ from zarya.research_fetch import (
 )
 from zarya.research_intent import (
     blocks_external,
+    local_task,
     research_profile,
     speaker_text,
 )
@@ -61,6 +62,7 @@ from zarya.research_plan import (
     reply_search_question,
     source_lookup,
 )
+from zarya.research_quote import CONFIRM as QUOTE_CONFIRM
 from zarya.research_quote import resolve_market_question, resolve_quote
 from zarya.source_material import resolve
 from zarya.telegram_store import TelegramStore, row, stamp
@@ -294,6 +296,8 @@ class ResearchEngine:
             speaker_links or forwarded or text_only or news or quote or market_question
             or reply_with_attachment
         ):
+            if local_task(speaker_question) or QUOTE_CONFIRM.fullmatch(speaker_question):
+                return False, None
             mode = "reply_decide"
             question = speaker_question
             # The parent remains the owner of the retained evidence.
