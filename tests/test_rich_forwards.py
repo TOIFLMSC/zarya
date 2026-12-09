@@ -701,7 +701,10 @@ async def test_selected_post_can_open_a_link_from_its_contents(tmp_path, deliver
 
 
 @pytest.mark.parametrize(
-    "operation", ["reuse", "refresh", "search", "offline", "expired", "expired_during_fetch"],
+    "operation", [
+        "reuse", "refresh", "search", "search_injection", "offline", "expired",
+        "expired_during_fetch", "expired_after_refresh", "expired_after_search", "own_photo",
+    ],
 )
 async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path, operation):
     from zarya import reply_research
@@ -710,6 +713,10 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
     x_url = "https://x.com/i/status/213060000000000001"
     project = "https://example.net/agents"
     excerpt = "Agent Inbox подключает агентов к SMS. RETAINED_DETAIL_TEST."
+    photo_url = "https://example.org/second"
+    sent_text = "Agent Inbox работает с SMS."
+    if operation == "search_injection":
+        sent_text += " PRIVATE_TEST_17"
 
     class ProjectFetch(Fetch):
         refreshed = False
@@ -739,27 +746,41 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
             data = json.loads(request["input"])
             retained = data.get("retained_sources")
             if retained is not None:
-                assert data["previous_answer"] == "Agent Inbox работает с SMS."
-                choice = self.selection
+                assert data["previous_answer"] == sent_text
                 self.retained.append(retained)
+                if operation == "search_injection":
+                    return ModelResult(text=json.dumps({
+                        "mode": "search", "public_question": data["previous_answer"],
+                        "link_id": None,
+                    }))
+                choice = self.selection
                 target = next(source for source in retained if source["url"] == project)
                 if choice == "expired":
                     async with store.db.transaction() as conn:
                         await purge(conn, "id=?", (first["snapshot"]["research_id"],))
+                search = choice in {"search", "expired_during_fetch", "expired_after_search"}
+                refresh = choice in {"refresh", "expired", "expired_during_fetch",
+                                     "expired_after_refresh", "own_photo"}
                 decision = {
-                    "mode": "search" if choice in {"search", "expired_during_fetch"} else "read",
-                    "public_question": "Какие каналы поддерживает Agent Inbox сегодня?"
-                    if choice in {"search", "expired_during_fetch"} else "",
-                    "link_id": target["id"]
-                    if choice in {"refresh", "expired", "expired_during_fetch"} else None,
+                    "mode": "search" if search else "read",
+                    "search_focus": "channels" if search else None,
+                    "search_source_id": target["id"] if search else None,
+                    "link_id": target["id"] if refresh else None,
                 }
             else:
-                decision = {"mode": "read", "public_question": "", "link_id": 1}
+                link_id = 1
+                if operation == "own_photo" and saw_parent:
+                    link_id = next(
+                        (entry["id"] for entry in data["candidate_links"]
+                         if entry["url"] == photo_url), None,
+                    )
+                decision = {"mode": "read", "public_question": "", "link_id": link_id}
             return ModelResult(text=json.dumps(decision))
 
     async with store_at(tmp_path) as store:
         await ready(store)
-        model = ForwardRelationModel("together", ModelResult(text="Agent Inbox работает с SMS."))
+        model = ForwardRelationModel("together", ModelResult(text=sent_text))
+        saw_parent = False
         fetch, choose = ProjectFetch(), Choose()
         dialogue = DialogueEngine(store, model)
         dialogue.research = research = ResearchEngine(store, choose, fetch)
@@ -771,19 +792,65 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
         first = await answer(dialogue, research, 2)
         assert fetch.calls == [x_url, project]
         await deliver(store, first, 4)
+        saw_parent = True
         fetch.calls.clear()
         fetch.refreshed = True
         question = {
             "reuse": "А что она делает?",
             "refresh": "Открой сайт ещё раз и скажи, что она делает.",
             "search": "А какие каналы поддерживает сейчас? Проверь.",
+            "search_injection": "А что говорят в независимых источниках?",
+            "expired_after_refresh": "Открой сайт ещё раз.",
+            "expired_after_search": "А какие каналы поддерживает сейчас? Проверь.",
+            "own_photo": "Заря, что по ссылке на этой фотографии?",
             "offline": "Без интернета скажи, что она делает.",
             "expired": "Перечитай сайт, что там нового?",
             "expired_during_fetch": "Открой сайт и проверь, какие каналы сейчас поддерживаются.",
         }[operation]
+        reply = {"message_id": 4, "from": {"id": 999}}
+        if operation == "own_photo":
+            current = photo(5, caption=question)
+            current["message"]["reply_to_message"] = reply
+            vision = VisionModel()
+            vision.result = ModelResult(text=json.dumps({
+                "observations": "Новый скриншот", "visible_text": photo_url,
+                "interpretation": "", "uncertainty": "",
+            }))
+            dialogue.photos = photos = PhotoEngine(store, vision, tmp_path)
+            await store.ingest("999", "zarya_test", [current])
+            if not (await store.db.all("SELECT id FROM photo_batches")):
+                assert await dialogue.claim("999") == {"skip": True}
+            await analyze(photos, PhotoTransport())
+            await answer(dialogue, research, 5)
+            assert fetch.calls == [photo_url]
+            assert not choose.retained
+            return
         await store.ingest("999", "zarya_test", [
-            event(5, text=question, reply_to_message={"message_id": 4, "from": {"id": 999}}),
+            event(5, text=question, reply_to_message=reply),
         ])
+        if operation.startswith("expired_after"):
+            from zarya.group_history import previous_current
+
+            assert await dialogue.claim("999") == {"skip": True}
+            lookup = await research.claim("999")
+            assert lookup
+            await research.execute(lookup)
+            assert await store.db.all(
+                "SELECT state FROM research_runs WHERE id=?", (lookup["id"],),
+            ) == [("completed",)]
+            proof = lookup["research_reply"]["proof"]
+            async with store.db.transaction() as conn:
+                await conn.execute(
+                    "UPDATE recent_messages SET received_at=0 WHERE bot_id='999' AND chat_id='42' "
+                    "AND message_id=4 AND role='assistant'",
+                )
+                assert not await previous_current(conn, "999", "42", first["access_version"], proof)
+                assert await research.valid(conn, lookup["id"])
+            assert await dialogue.claim("999") == {"skip": True}
+            assert await store.db.all(
+                "SELECT state,sources,result FROM research_runs WHERE id=?", (lookup["id"],),
+            ) == [("cancelled", "[]", None)]
+            return
         if operation in {"expired", "expired_during_fetch"}:
             assert await dialogue.claim("999") == {"skip": True}
             lookup = await research.claim("999")
@@ -806,10 +873,21 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
                        for s in provided)
         else:
             assert not choose.retained
-        if operation == "search":
+        if operation == "search_injection":
+            assert not choose.calls
+            assert await store.db.all(
+                "SELECT public_question FROM research_runs WHERE job_id=?", (follow["job_id"],),
+            ) == [(None,)]
+        elif operation == "search":
             (search,) = choose.calls
             assert search["max_tool_calls"] == 3
             assert "RETAINED_DETAIL_TEST" not in search["input"]
+            assert json.loads(search["input"]) == {
+                "question": f"Проверь, какие каналы связи поддерживает проект с этой страницы."
+                f" Страница: {project}",
+                "provided_material": "",
+                "sources": [],
+            }
         else:
             assert not choose.calls
         if operation == "refresh":

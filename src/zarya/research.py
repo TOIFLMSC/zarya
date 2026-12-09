@@ -54,9 +54,11 @@ from zarya.research_plan import (
     OUTPUT_CONTRACT,
     POST_INTENT_PROMPT,
     REPLY_INTENT_PROMPT,
+    REPLY_SEARCH_FOCUS,
     followup_input,
     hosted_search_input,
     merge_analysis,
+    reply_search_question,
     source_lookup,
 )
 from zarya.research_quote import resolve_market_question, resolve_quote
@@ -189,11 +191,16 @@ class ResearchEngine:
             source["forwarded"] or source["attachments"] or source["urls"]
             for source in selected["messages"]
         )
+        reply_with_attachment = bool(research_reply) and any(
+            source["message_id"] == message["message_id"] and source["attachments"]
+            for source in selected["messages"]
+        )
         decide = (
             not forwarded
             and has_post
             and (
                 bound_post
+                or reply_with_attachment
                 or any(
                     source["forwarded"]
                     or source["message_id"] != message["message_id"]
@@ -285,6 +292,7 @@ class ResearchEngine:
         )
         if research_reply and not (
             speaker_links or forwarded or text_only or news or quote or market_question
+            or reply_with_attachment
         ):
             mode = "reply_decide"
             question = speaker_question
@@ -546,16 +554,23 @@ class ResearchEngine:
                 limit = SEARCH_TOOL_LIMIT - (FOLLOWUP_TOOLS if work["can_followup"] else 0)
                 if work.get("research_reply") and work["profile"] == "answer":
                     limit = 3
-                search_input = (
-                    hosted_search_input(
+                if work.get("research_reply"):
+                    # This question was built from a fixed focus and a verified public URL.
+                    search_input = {
+                        "question": work["public_question"],
+                        "provided_material": "",
+                        "sources": [],
+                    }
+                elif fallback:
+                    search_input = hosted_search_input(
                         "Найди доступное описание и сведения о содержании именно этих "
                         "YouTube-роликов. Сверяй video ID; не подменяй их похожими видео. "
                         "Если сведений нет, честно скажи. Не утверждай, что посмотрел видеоряд.",
                         "",
                         fallback_sources,
                     )
-                    if fallback
-                    else hosted_search_input(
+                else:
+                    search_input = hosted_search_input(
                         work["public_question"] or work["question"],
                         work["material"],
                         public_search_sources(work["sources"], sources)
@@ -563,7 +578,6 @@ class ResearchEngine:
                         else sources,
                         links_only=bool(work["public_question"]),
                     )
-                )
                 request = {
                     "model": work["model"],
                     "reasoning": {"effort": work["reasoning"]},
@@ -674,6 +688,18 @@ class ResearchEngine:
             [{"id": s["id"], "url": s["url"], "origin": "reply"} for s in retained]
             if retained is not None else post_candidates(work["sources"], sources)
         )
+        decision_fields = {
+            "mode": {"type": "string", "enum": ["read", "search"]},
+            "link_id": {"type": ["integer", "null"]},
+            **(
+                {
+                    "search_source_id": {"type": ["integer", "null"]},
+                    "search_focus": {"type": ["string", "null"],
+                                     "enum": [*REPLY_SEARCH_FOCUS, None]},
+                }
+                if retained is not None else {"public_question": {"type": "string"}}
+            ),
+        }
         request = {
             "model": work["model"],
             "reasoning": {"effort": "low"},
@@ -701,12 +727,8 @@ class ResearchEngine:
                     "schema": {
                         "type": "object",
                         "additionalProperties": False,
-                        "properties": {
-                            "mode": {"type": "string", "enum": ["read", "search"]},
-                            "public_question": {"type": "string"},
-                            "link_id": {"type": ["integer", "null"]},
-                        },
-                        "required": ["mode", "public_question", "link_id"],
+                        "properties": decision_fields,
+                        "required": list(decision_fields),
                     },
                 }
             },
@@ -771,27 +793,38 @@ class ResearchEngine:
         if result.state == "completed":
             try:
                 decision = json.loads(result.text)
-                if not isinstance(decision, dict) or set(decision) - {
-                    "mode", "public_question", "link_id",
-                }:
+                if not isinstance(decision, dict) or set(decision) - decision_fields.keys():
                     raise ValueError
-                query = decision.get("public_question")
-                if not isinstance(query, str) or decision.get("mode") not in ("read", "search"):
+                mode = decision.get("mode")
+                if mode not in ("read", "search"):
                     raise ValueError
-                query = query.strip()
                 link_id = decision.get("link_id")
                 if link_id is not None and (
                     type(link_id) is not int or not 1 <= link_id <= len(candidates)
                 ):
                     raise ValueError
-                if decision["mode"] == "search" and not 0 < len(query) <= 700:
-                    raise ValueError
-                if decision["mode"] == "search":
-                    public_question = query
+                if retained is None:
+                    query = decision.get("public_question")
+                    if not isinstance(query, str):
+                        raise ValueError
+                    if mode == "search":
+                        public_question = query.strip()
+                        if not 0 < len(public_question) <= 700:
+                            raise ValueError
+                elif mode == "search":
+                    source_id = decision.get("search_source_id")
+                    focus = decision.get("search_focus")
+                    if (
+                        type(source_id) is not int or not 1 <= source_id <= len(candidates)
+                        or not isinstance(focus, str) or focus not in REPLY_SEARCH_FOCUS
+                    ):
+                        raise ValueError
+                    public_question = reply_search_question(focus, candidates[source_id - 1]["url"])
                 if link_id is not None:
                     link = candidates[link_id - 1]
                     chosen = {"requested_url": link["url"], "linked_from": link["origin"]}
             except (ValueError, TypeError):
+                public_question = None
                 result.state, result.error = "invalid", "invalid_research_intent"
         async with self.store.gate, self.db.transaction() as conn:
             valid = await self.search_current(conn, work)

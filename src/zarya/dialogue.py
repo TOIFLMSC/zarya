@@ -56,6 +56,7 @@ from zarya.research_intent import (
     usable_post_text,
 )
 from zarya.research_logic import RESEARCH_WAIT, research_answer_text, source_failure_text
+from zarya.research_logic import purge as purge_research
 from zarya.research_plan import answer_mode as research_answer_mode
 from zarya.research_plan import answer_policy as research_answer_policy
 from zarya.response_links import (
@@ -428,6 +429,9 @@ class DialogueEngine:
                 {"proof": assistant_proof, "ids": inherited_research[0]}
                 if assistant_proof and inherited_research else None
             )
+            if payload.get("research_reply") and payload["research_reply"] != research_reply:
+                await purge_research(conn, "job_id=?", (job_id,))
+                return {"skip": True}
             behavior_state = None
             if (should_answer or trigger == "ambient") and not (
                 payload.get("service_reply") or current_messages or digest
@@ -749,13 +753,8 @@ class DialogueEngine:
                 if waiting:
                     return {"skip": True}
                 if research_context and research_context["mode"] == "reuse":
-                    if (
-                        not inherited_research or not assistant_reply
-                        or research_reply != payload.get("research_reply")
-                    ):
-                        await conn.execute(
-                            "UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,),
-                        )
+                    if not inherited_research or not assistant_reply:
+                        await purge_research(conn, "job_id=?", (job_id,))
                         return {"skip": True}
                     ids, evidence = inherited_research
                     compact = reply_research.compact(evidence)
