@@ -704,7 +704,7 @@ async def test_selected_post_can_open_a_link_from_its_contents(tmp_path, deliver
     "operation", [
         "reuse", "refresh", "search", "search_injection", "offline", "expired",
         "expired_during_fetch", "expired_after_refresh", "expired_after_search", "own_photo",
-        "study",
+        "study", "source",
     ],
 )
 async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path, operation):
@@ -715,7 +715,10 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
     project = "https://example.net/agents"
     excerpt = "Agent Inbox подключает агентов к SMS. RETAINED_DETAIL_TEST."
     photo_url = "https://example.org/second"
-    study = "Проведи исследование и сравни цены Agent Inbox и Twilio."
+    standalone = {
+        "study": "Проведи исследование и сравни цены Agent Inbox и Twilio.",
+        "source": "Найди официальный документ Twilio о сроке хранения SMS.",
+    }
     sent_text = "Agent Inbox работает с SMS."
     if operation == "search_injection":
         sent_text += " PRIVATE_TEST_17"
@@ -771,10 +774,11 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
                 }
             else:
                 link_id = 1
-                if operation == "study" and saw_parent:
-                    assert data["question"] == study and "previous_answer" not in data
+                if operation in standalone and saw_parent:
+                    question = standalone[operation]
+                    assert data["question"] == question and "previous_answer" not in data
                     return ModelResult(text=json.dumps({
-                        "mode": "search", "public_question": study, "link_id": None,
+                        "mode": "search", "public_question": question, "link_id": None,
                     }))
                 if operation == "own_photo" and saw_parent:
                     link_id = next(
@@ -807,7 +811,7 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
             "refresh": "Открой сайт ещё раз и скажи, что она делает.",
             "search": "А какие каналы поддерживает сейчас? Проверь.",
             "search_injection": "А что говорят в независимых источниках?",
-            "study": study,
+            **standalone,
             "expired_after_refresh": "Открой сайт ещё раз.",
             "expired_after_search": "А какие каналы поддерживает сейчас? Проверь.",
             "own_photo": "Заря, что по ссылке на этой фотографии?",
@@ -874,10 +878,10 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
             return
         follow = await answer(dialogue, research, 5)
         body = json.loads(follow["request"]["input"])
-        if operation == "study":
-            (search,) = choose.calls
-            assert "Twilio" in json.loads(search["input"])["question"]
-            assert "RETAINED_DETAIL_TEST" not in search["input"]
+        if operation in standalone:
+            initial, *_ = choose.calls
+            assert standalone[operation] == json.loads(initial["input"])["question"]
+            assert all("RETAINED_DETAIL_TEST" not in call["input"] for call in choose.calls)
             assert not choose.retained
             return
         assert fetch.calls == ([project] if operation == "refresh" else [])

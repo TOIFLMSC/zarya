@@ -290,7 +290,7 @@ class ResearchEngine:
             if news or text_only or wants_search(speaker_question)
             else "read"
         )
-        if research_reply and profile != "study" and not (
+        if research_reply and profile == "answer" and not (
             speaker_links or forwarded or text_only or news or quote or market_question
             or reply_with_attachment
         ):
