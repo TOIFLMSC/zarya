@@ -176,7 +176,104 @@ async def test_comment_edit_preserves_the_independent_forward(tmp_path, stage):
         ) == [(2,), (3,)]
 
 
-async def test_private_comment_is_ready_without_waiting_for_a_forward(tmp_path):
+@pytest.mark.parametrize("relation", ["together", "separate"])
+async def test_private_comment_waits_for_forward_delivered_in_a_later_poll(
+    tmp_path, monkeypatch, relation
+):
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        model = ForwardRelationModel(relation, ModelResult(text="Тезисы выбранного поста."))
+        dialogue = DialogueEngine(store, model)
+        await store.ingest("999", "zarya_test", [event(2, text=OLD)])
+        await drain(dialogue)
+        model.calls.clear()
+
+        received = time.time()
+        clock = [received]
+        monkeypatch.setattr(time, "time", lambda: clock[0])
+        sent = int(received) - 7
+        await store.ingest("999", "zarya_test", [event(3, text="саммари плз", date=sent)])
+        clock[0] = received + 7.25
+        assert await dialogue.claim("999") is None
+        assert not model.relations and not model.calls
+
+        clock[0] = received + 7.303
+        await store.ingest("999", "zarya_test", [
+            event(4, text=BODY, date=sent, forward_origin={"type": "channel"}),
+        ])
+        await drain(dialogue)
+        (classification,) = model.relations
+        assert json.loads(classification["input"])["forward"]["text"] == BODY
+        requests = [json.loads(request["input"]) for request in model.calls]
+        question = requests[0]
+        assert question["current_message"]["text"] == "саммари плз"
+        if relation == "together":
+            (answer,) = requests
+        else:
+            assert "selected_material" not in question
+            _, answer = requests
+        assert [item["message_id"] for item in answer["selected_material"]["messages"]] == [4]
+        rows = await store.db.all(
+            "SELECT json_extract(payload,'$.reply_id') FROM outbox "
+            "WHERE json_extract(payload,'$.reply_id') IN (3,4)"
+        )
+        assert rows == ([(3,)] if relation == "together" else [(3,), (4,)])
+
+
+async def test_private_wait_expires_after_restart(tmp_path, monkeypatch):
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        received = time.time()
+        clock = [received]
+        monkeypatch.setattr(time, "time", lambda: clock[0])
+        await store.ingest("999", "zarya_test", [
+            event(2, text="Обычный вопрос.", date=int(received)),
+        ])
+        await store.recover("999")
+        dialogue = DialogueEngine(store, FakeModel())
+        clock[0] = received + 11.9
+        assert await dialogue.claim("999") is None
+        clock[0] = received + 12.01
+        assert (await dialogue.claim("999"))["reply_id"] == 2
+
+
+async def test_edit_keeps_original_private_wait(tmp_path, monkeypatch):
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        received = time.time()
+        clock = [received]
+        monkeypatch.setattr(time, "time", lambda: clock[0])
+        sent = int(received)
+        await store.ingest("999", "zarya_test", [event(2, text="Тезисы?", date=sent)])
+        clock[0] = received + 3
+        revised = event(3, message_id=2, text="Тезисы, пожалуйста.", date=sent)["message"]
+        await store.ingest("999", "zarya_test", [{"update_id": 3, "edited_message": revised}])
+        clock[0] = received + 7.3
+        model = ForwardRelationModel("together")
+        dialogue = DialogueEngine(store, model)
+        assert await dialogue.claim("999") is None
+        await store.ingest("999", "zarya_test", [
+            event(4, message_id=3, text=BODY, date=sent, forward_origin={"type": "channel"}),
+        ])
+        await drain(dialogue)
+        (request,) = model.calls
+        body = json.loads(request["input"])
+        assert body["current_message"]["text"] == revised["text"]
+        assert body["selected_material"]["messages"][0]["message_id"] == 3
+
+
+@pytest.mark.parametrize("extra", [
+    {"text": "Что здесь? https://example.org/article"},
+    {"text": "Тезисы?", "reply_to_message": {"message_id": 1, "from": {"id": 42}}},
+])
+async def test_private_selected_source_skips_wait(tmp_path, extra):
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        await store.ingest("999", "zarya_test", [event(2, date=int(time.time()), **extra)])
+        assert (await DialogueEngine(store, FakeModel()).claim("999"))["reply_id"] == 2
+
+
+async def test_backlog_private_comment_is_ready_without_waiting_for_a_forward(tmp_path):
     async with store_at(tmp_path) as store:
         await private_ready(store)
         await store.ingest("999", "zarya_test", [event(2, text="Суммируй этот пост")])
