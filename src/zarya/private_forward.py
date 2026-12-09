@@ -218,7 +218,7 @@ async def messages(
         if not active or not source or source[0] != ref["event_id"]:
             return None
         current[name] = source[1]
-    return current
+    return current if eligible_comment(current["comment"]) else None
 
 
 async def append_album_text(

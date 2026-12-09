@@ -220,6 +220,37 @@ async def test_private_comment_waits_for_forward_delivered_in_a_later_poll(
         assert rows == ([(3,)] if relation == "together" else [(3,), (4,)])
 
 
+@pytest.mark.parametrize("first_started", [False, True])
+async def test_two_private_pairs_answer_their_own_comments(tmp_path, first_started):
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        model = ForwardRelationModel("together")
+        dialogue = DialogueEngine(store, model)
+        sent = int(time.time())
+        await store.ingest("999", "zarya_test", [
+            event(2, text="Кратко?", date=sent),
+            event(3, text=BODY, date=sent, forward_origin={"type": "channel"}),
+        ])
+        await choose_forward_relation(dialogue)
+        work = await dialogue.claim("999") if first_started else None
+        await store.ingest("999", "zarya_test", [
+            event(4, text="О чём этот пост?", date=sent),
+            event(5, text="Состав орбитальной станции.", date=sent,
+                  forward_origin={"type": "channel"}),
+        ])
+        if work:
+            await dialogue.execute(work)
+        await drain(dialogue)
+        requests = [json.loads(request["input"]) for request in model.calls]
+        assert [
+            (r["current_message"]["text"], r["selected_material"]["messages"][0]["message_id"])
+            for r in requests
+        ] == [("Кратко?", 3), ("О чём этот пост?", 5)]
+        assert await store.db.all(
+            "SELECT json_extract(payload,'$.reply_id') FROM outbox ORDER BY id"
+        ) == [(2,), (4,)]
+
+
 async def test_private_wait_expires_after_restart(tmp_path, monkeypatch):
     async with store_at(tmp_path) as store:
         await private_ready(store)
@@ -260,6 +291,33 @@ async def test_edit_keeps_original_private_wait(tmp_path, monkeypatch):
         body = json.loads(request["input"])
         assert body["current_message"]["text"] == revised["text"]
         assert body["selected_material"]["messages"][0]["message_id"] == 3
+
+
+async def test_private_edit_with_direct_link_releases_candidate_pair(tmp_path):
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        model = ForwardRelationModel("together")
+        dialogue = DialogueEngine(store, model)
+        sent = int(time.time())
+        await store.ingest("999", "zarya_test", [
+            event(2, text="Тезисы?", date=sent),
+            event(3, text=BODY, date=sent, forward_origin={"type": "channel"}),
+        ])
+        question = "Объясни содержание https://example.org/article"
+        revised = event(4, message_id=2, text=question, date=sent)["message"]
+        await store.ingest("999", "zarya_test", [{"update_id": 4, "edited_message": revised}])
+        await drain(dialogue)
+        assert not model.relations
+        first, second = [json.loads(request["input"]) for request in model.calls]
+        assert first["current_message"]["text"] == question
+        assert all(
+            m["message_id"] != 3
+            for m in first.get("selected_material", {}).get("messages", [])
+        )
+        assert second["selected_material"]["messages"][0]["message_id"] == 3
+        assert await store.db.all(
+            "SELECT json_extract(payload,'$.reply_id') FROM outbox ORDER BY id"
+        ) == [(2,), (3,)]
 
 
 @pytest.mark.parametrize("extra", [
