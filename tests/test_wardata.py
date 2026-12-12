@@ -44,6 +44,25 @@ async def test_command_does_not_send_handles(tmp_path, monkeypatch):
         send.assert_not_called()
 
 
+@pytest.mark.parametrize("status", [429, 503, 403, 410])
+async def test_transport_status(tmp_path, monkeypatch, status):
+    from unittest.mock import MagicMock
+
+    import aiohttp
+
+    from zarya.wardata import Expired
+
+    configure(tmp_path, monkeypatch)
+    (tmp_path / "service").write_text("synthetic")
+    request = MagicMock()
+    request.return_value.__aenter__.return_value.status = status
+    monkeypatch.setattr(aiohttp.ClientSession, "request", request)
+    archive = Archive(tmp_path, "a" * 32, 1)
+    expected = OSError if status in {429, 503} else Expired if status == 410 else ValueError
+    with pytest.raises(expected):
+        await archive.send("GET", "/v1/years", "test")
+
+
 def test_bot_at_end_is_not_a_private_mention():
     from zarya.archive_research import addressed_data
 
@@ -81,7 +100,8 @@ async def test_telegram_entities_are_private(tmp_path, monkeypatch):
         send.assert_not_called()
 
 
-async def test_resume_after_classification(tmp_path, monkeypatch):
+@pytest.mark.parametrize("date_field", ["published", "event", "mentioned"])
+async def test_resume_after_classification(tmp_path, monkeypatch, date_field):
     import asyncio
 
     configure(tmp_path, monkeypatch)
@@ -89,7 +109,7 @@ async def test_resume_after_classification(tmp_path, monkeypatch):
 
     async def years(self, method, path, key, body=None):
         nonlocal attempts
-        assert path == "/v1/years"
+        assert path == "/v1/years?date_field=" + date_field
         attempts += 1
         if attempts == 1:
             raise asyncio.CancelledError
@@ -104,7 +124,7 @@ async def test_resume_after_classification(tmp_path, monkeypatch):
                     route="archive",
                     subject="",
                     dates=["02-29"],
-                    date_field="published",
+                    date_field=date_field,
                     modality=None,
                     all_years=True,
                     mode="selection",
@@ -226,7 +246,7 @@ async def test_pages(tmp_path, monkeypatch, failure):
                         post_id=i,
                         source="Афиша",
                         published_at="2025-05-23",
-                        excerpt="Пост" + str(i // 2),
+                        excerpt="Пост" + str(i if failure == "long" else i // 2),
                         url="https://t.me/c/12/123",
                     )
                     for i in range(pos + 1, end + 1)
@@ -254,6 +274,7 @@ async def test_pages(tmp_path, monkeypatch, failure):
             assert "недоступен" in analysis["notice"]
         elif failure == "long":
             assert len(ack) == analysis["read"] == 521
+            assert analysis["sampled"] and len(research_data["sources"]) == 500
         elif failure == "expired":
             assert len(keys) == 2
             assert len(ack) == analysis["read"] == 101

@@ -123,6 +123,8 @@ class Archive:
         ):
             if response.status == 410:
                 raise Expired
+            if response.status in {429, 502, 503, 504}:
+                raise OSError("archive_temporary")
             if response.status not in {200, 202}:
                 raise ValueError("archive_unavailable")
             return await response.json()

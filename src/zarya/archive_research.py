@@ -283,16 +283,19 @@ async def classify(engine: "ResearchEngine", work: Data, context: Data) -> Inten
 
 
 async def checkpoint(engine: "ResearchEngine", work: Data, state: Data) -> None:
+    saved = json.dumps({"saved": state}, ensure_ascii=False, separators=(",", ":"))
     async with engine.store.gate, engine.db.transaction() as conn:
         if not await engine.search_current(conn, work, "fetching"):
             raise ValueError("cancelled")
         await conn.execute(
             "UPDATE research_runs SET material=? WHERE id=?",
-            (json.dumps({"saved": state}), work["id"]),
+            (saved, work["id"]),
         )
 
 
-async def retrieve(engine: "ResearchEngine", work: Data, api: Archive, state: Data) -> Data:
+async def retrieve(
+    engine: "ResearchEngine", work: Data, api: Archive, state: Data, deadline: float
+) -> Data:
     intent = Intent.model_validate(state["intent"])
     if re.search(r"https?://|@\w|[\r\n]|(?:\d[ ()\-]*){10,}", intent.subject, re.I):
         raise ValueError
@@ -302,7 +305,8 @@ async def retrieve(engine: "ResearchEngine", work: Data, api: Archive, state: Da
         f"{api.audience}:{state.get('restart', 0)}",
     )
     if not state.get("selection"):
-        years = await api.send("GET", "/v1/years", key) if intent.all_years else []
+        years_path = "/v1/years?date_field=" + intent.date_field
+        years = await api.send("GET", years_path, key) if intent.all_years else []
         query = intent.query(years)
         if intent.all_years and not query["scope"]["dates"]:
             return {"notice": "В охваченных годах такого дня нет."}
@@ -335,7 +339,8 @@ async def retrieve(engine: "ResearchEngine", work: Data, api: Archive, state: Da
         if state["cursor"] is None:
             break
         try:
-            page = await api.send("GET", path + "/items?cursor=" + state["cursor"], key)
+            async with asyncio.timeout_at(deadline):
+                page = await api.send("GET", path + "/items?cursor=" + state["cursor"], key)
         except (OSError, TimeoutError, aiohttp.ClientError):
             if not state["seen"]:
                 raise
@@ -432,15 +437,16 @@ async def execute(engine: "ResearchEngine", work: Data) -> None:
         if state["intent"]["route"] == "clarify":
             report = {"notice": "За какой год или годы посмотреть?", "intent": state["intent"]}
         else:
+            deadline = asyncio.get_running_loop().time() + 165
             async with asyncio.timeout(180):
                 try:
-                    report = await retrieve(engine, work, api, state)
+                    report = await retrieve(engine, work, api, state, deadline)
                 except Expired:
                     if state.get("restart"):
                         raise
                     state = {"intent": state["intent"], "restart": 1}
                     await checkpoint(engine, work, state)
-                    report = await retrieve(engine, work, api, state)
+                    report = await retrieve(engine, work, api, state, deadline)
             sources = state.get("sources", [])
             if len(sources) > 500:
                 report["summary"] += (
