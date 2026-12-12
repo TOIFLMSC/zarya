@@ -25,7 +25,11 @@ async def test_selected_403_page_is_opened_in_the_hosted_tool(tmp_path, has_cont
         })
         work["material"] = "PRIVATE_MATERIAL_SENTINEL"
         work["question"] = "PRIVATE_QUESTION_SENTINEL"
-        data = analysis() if has_content else {"summary": "Только меню", "claims": []}
+        data = analysis() | {"direct_content_urls": [URL]}
+        if not has_content:
+            data["direct_content_urls"] = []
+            data["summary"] = "Только меню"
+            data["claims"][0]["text"] = "В доступном тексте нет содержательных данных."
         model.generate = AsyncMock(return_value=ModelResult(
             text=json.dumps(data),
             search_actions=[{"type": "open_page", "status": "completed", "url": URL}],
@@ -157,10 +161,11 @@ async def test_reply_to_selected_link_opens_it_first_after_403(tmp_path, mode):
                 "mode": mode, "link_id": None,
                 "public_question": "Что объясняется в документе?" if mode == "search" else "",
             })),
-            ModelResult(text=json.dumps(analysis()), search_actions=[
-                {"type": "open_page", "status": "completed", "url": URL},
-                *([action()] if mode == "search" else []),
-            ]),
+            ModelResult(
+                text=json.dumps(analysis() | {"direct_content_urls": [URL]}),
+                search_actions=[{"type": "open_page", "status": "completed", "url": URL},
+                                *([action()] if mode == "search" else [])],
+            ),
         ])
         dialogue = DialogueEngine(store, FakeModel())
         dialogue.research = research = ResearchEngine(store, model, fetch)
@@ -169,6 +174,8 @@ async def test_reply_to_selected_link_opens_it_first_after_403(tmp_path, mode):
         work = await research.claim("999")
         assert work["mode"] == "decide"
         await research.execute(work)
+        intent = model.generate.await_args_list[0].args[0]
+        assert intent["text"]["format"]["schema"]["properties"]["link_id"] == {"type": "null"}
         hosted = model.generate.await_args_list[1].args[0]
         assert json.loads(hosted["input"])["direct_open_urls"] == [URL]
         assert "PRIVATE_POST_SENTINEL" not in hosted["input"]

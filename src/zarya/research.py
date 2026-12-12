@@ -739,10 +739,12 @@ class ResearchEngine:
             [{"id": s["id"], "url": s["url"], "origin": "reply"} for s in retained]
             if retained is not None else post_candidates(work["sources"], sources)
         )
+        blocked_urls = direct_open_urls(sources)
         modes = ["reuse", "read", "search"] if retained is not None else ["read", "search"]
         decision_fields = {
             "mode": {"type": "string", "enum": modes},
-            "link_id": {"type": ["integer", "null"]},
+            "link_id": {"type": "null"} if blocked_urls and not candidates
+            else {"type": ["integer", "null"]},
             **(
                 {
                     "search_source_id": {"type": ["integer", "null"]},
@@ -888,7 +890,7 @@ class ResearchEngine:
             valid = await self.search_current(conn, work)
             resume_read = (
                 valid and result.state == "completed" and not public_question and not chosen
-                and retained is None and bool(direct_open_urls(sources))
+                and retained is None and bool(blocked_urls)
             )
             updated = await conn.execute(
                 "UPDATE model_calls SET state=?,model=COALESCE(?,model),pricing_profile=?,"
@@ -1016,7 +1018,11 @@ class ResearchEngine:
                     action_page(action) for action in actions
                     if action.get("type") == "open_page" and action.get("status") == "completed"
                 } & set(direct_urls)
-                skipped_direct = set(direct_urls) - opened_direct
+                reported_content = decoded.get("direct_content_urls")
+                read_direct = {
+                    url for url in reported_content if isinstance(url, str) and url in opened_direct
+                } if isinstance(reported_content, list) else set()
+                unread_direct = set(direct_urls) - read_direct
                 has_search_action = any(
                     a.get("status") == "completed" and a.get("type") == "search" for a in actions
                 )
@@ -1070,7 +1076,7 @@ class ResearchEngine:
                             u = evidence_url(str(s.get("url", "")))
                         except ValueError:
                             continue
-                        if references_post(u, blocked_x) or u in skipped_direct or (
+                        if references_post(u, blocked_x) or u in unread_direct or (
                             direct_only and u not in opened_direct
                         ):
                             continue
@@ -1093,7 +1099,7 @@ class ResearchEngine:
                         u = evidence_url(citation["url"])
                     except ValueError:
                         continue
-                    if references_post(u, blocked_x) or u in skipped_direct or (
+                    if references_post(u, blocked_x) or u in unread_direct or (
                         direct_only and u not in opened_direct
                     ):
                         continue
@@ -1131,6 +1137,8 @@ class ResearchEngine:
                         continue
                     if direct_urls and claim["verdict"] == "uncertain":
                         references = [url for url in references if url not in direct_urls]
+                    if unread_direct.intersection(references):
+                        continue
                     feed_refs = claim.get("feeds", [])
                     if not isinstance(feed_refs, list):
                         raise ValueError("unknown_feed")
@@ -1212,9 +1220,9 @@ class ResearchEngine:
                         s["url"] for s in sources if s.get("url") in opened_direct
                         and s["id"] not in supported
                     }
-                    if not searched and not supported:
+                    if not supported:
                         analysis["summary"] = (
-                            "На открытой странице не удалось прочитать нужные данные."
+                            "Не удалось получить нужные данные по выбранной странице."
                         )
                         analysis["needs_followup"] = False
                     sources = [

@@ -755,6 +755,7 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
                     self.calls.append(request)
                     return ModelResult(text=json.dumps({
                         "summary": fresh_text,
+                        "direct_content_urls": [project],
                         "claims": [{"text": fresh_text, "kind": "fact", "verdict": "supported",
                                     "urls": [project]}],
                     }), search_actions=[
