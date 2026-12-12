@@ -25,6 +25,19 @@ SUPERSEDABLE_JOB = (
 # Pending edits of separate group replies keep their original queue order.
 NEWER_JOB = "n.id>j.id AND COALESCE(json_extract(n.payload,'$.original_job_id'),n.id)>j.id"
 
+# A selected attachment depends on a fresh, unsuperseded job (aliases j and e).
+CURRENT_MEDIA_REQUEST = (
+    "CAST(strftime('%s',j.created_at) AS REAL)>=? "
+    "AND NOT EXISTS (SELECT 1 FROM jobs n JOIN events ne ON ne.id=n.event_id "
+    "WHERE ne.bot_id=e.bot_id AND ne.chat_id=e.chat_id "
+    f"AND {NEWER_JOB} AND {SUPERSEDABLE_JOB} "
+    "AND json_extract(n.payload,'$.sender_id')=json_extract(j.payload,'$.sender_id') "
+    "AND COALESCE(json_extract(n.payload,'$.thread_id'),0)="
+    "COALESCE(json_extract(j.payload,'$.thread_id'),0) "
+    "AND json_extract(n.payload,'$.trigger') IN "
+    "('private','name','mention','reply','continuation')) "
+)
+
 
 def message_text(message: dict[str, Any]) -> str:
     text = content_text(message, 4000)

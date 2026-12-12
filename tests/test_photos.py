@@ -160,9 +160,9 @@ class DocumentPhotoTransport(PhotoTransport):
         return await self.download_photo(file_id)
 
 
-def image_document(number, *, album=None, caption="", file="document"):
+def image_document(number, *, chat=-100, album=None, caption="", file="document"):
     fields = {"media_group_id": album} if album else {}
-    return event(number, -100, "", caption=caption, document={
+    return event(number, chat, "", caption=caption, document={
         "file_id": file, "file_name": "screen.png", "mime_type": "image/png",
     }, **fields)
 
@@ -216,7 +216,29 @@ async def test_withdrawn_document_question_stops_processing_and_allows_new_reque
         assert reply["reply_id"] == 5 and len(reply["snapshot"]["photo_refs"]) == 1
 
 
-async def test_edit_then_reply_reassembles_every_image_document_in_album(tmp_path):
+@pytest.mark.parametrize("stale", ["superseded", "expired"])
+async def test_stale_private_document_request_never_starts_download(tmp_path, stale):
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = VisionModel()
+        dialogue = DialogueEngine(store, model)
+        dialogue.photos = photos = PhotoEngine(store, model, tmp_path)
+        await store.ingest("999", "zarya_test", [image_document(2, chat=42, caption="Что там?")])
+        assert (await dialogue.claim("999"))["skip"]
+        if stale == "superseded":
+            await store.ingest("999", "zarya_test", [event(3, text="Заря, другой вопрос")])
+        else:
+            async with store.db.transaction() as conn:
+                await conn.execute("UPDATE jobs SET created_at='2000-01-01' WHERE state='pending'")
+        transport = DocumentPhotoTransport()
+        work = await photos.claim("999")
+        if work and not work.get("skip"):
+            await photos.execute(work, transport)
+        assert not transport.downloads and not model.calls
+
+
+@pytest.mark.parametrize("during_analysis", [False, True])
+async def test_edit_then_reply_reassembles_every_image_document_in_album(tmp_path, during_analysis):
     async with store_at(tmp_path) as store:
         await ready(store, -100)
         model = VisionModel()
@@ -232,20 +254,34 @@ async def test_edit_then_reply_reassembles_every_image_document_in_album(tmp_pat
         )])
         assert (await dialogue.claim("999"))["skip"]
         transport = DocumentPhotoTransport()
-        await analyze(photos, transport)
-        old = await dialogue.claim("999")
-        await dialogue.execute(old)
+        processing = None
+        if during_analysis:
+            model.release = asyncio.Event()
+            processing = asyncio.create_task(analyze(photos, transport))
+            await asyncio.wait_for(model.entered.wait(), 2)
+        else:
+            await analyze(photos, transport)
+            old = await dialogue.claim("999")
+            await dialogue.execute(old)
         assert transport.downloads == ["one", "two"]
         edited = image_document(5, album="a", caption="Новая подпись", file="two")["message"]
         edited["message_id"] = 3
         await store.ingest("999", "zarya_test", [{"update_id": 5, "edited_message": edited}])
-        while work := await dialogue.claim("999"):
-            if not work["skip"]:
-                await dialogue.execute(work)
+        if processing:
+            model.release.set()
+            await asyncio.wait_for(processing, 2)
+        assert (await store.db.one("SELECT state,error_code FROM photo_batches WHERE id=1")) == (
+            "cancelled", "edited",
+        )
         await store.ingest("999", "zarya_test", [event(
             6, -100, "Заря, глянь снова", reply_to_message={"message_id": 2},
         )])
-        assert (await dialogue.claim("999"))["skip"]
+        for _ in range(3):
+            assert (await dialogue.claim("999"))["skip"]
+            if await store.db.one("SELECT 1 FROM photo_batches WHERE state='queued'"):
+                break
+        else:
+            pytest.fail("Expected a new batch for the current album revisions")
         transport.downloads.clear()
         await analyze(photos, transport)
         fresh = await dialogue.claim("999")

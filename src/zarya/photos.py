@@ -14,6 +14,7 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from zarya import private_forward
+from zarya.dialogue_logic import CURRENT_MEDIA_REQUEST
 from zarya.media_processing import MAX_MEDIA_BYTES
 from zarya.models import Settings
 from zarya.openai_adapter import ModelAdapter, ModelResult, estimate_cost, pricing_profile
@@ -169,8 +170,8 @@ class PhotoEngine:
             "AND r.access_version=j.access_version "
             "WHERE j.id=b.request_job_id AND j.state='pending' AND e.disposition='accepted' "
             "AND e.bot_id=b.bot_id AND e.chat_id=b.chat_id AND j.access_version=b.access_version "
-            "AND e.payload!='{}'))",
-            (batch, time.time() - 90 * 86400, require_request),
+            f"AND e.payload!='{{}}' AND {CURRENT_MEDIA_REQUEST}))",
+            (batch, time.time() - 90 * 86400, require_request, time.time() - 600),
         )
         if require_enabled:
             settings = Settings.model_validate_json(
@@ -484,7 +485,9 @@ class PhotoEngine:
                 await self.cancel_stale_request(conn, work["id"])
                 return
             await conn.execute(
-                "UPDATE photo_batches SET state=?,result=?,error_code=?,finished_at=? WHERE id=?",
+                "UPDATE photo_batches SET state=?,result=?,"
+                "error_code=COALESCE(CASE WHEN state='cancelled' THEN error_code END,?),"
+                "finished_at=? WHERE id=?",
                 (
                     result.state if allowed else "cancelled",
                     observation if allowed else None,
