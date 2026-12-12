@@ -645,6 +645,21 @@ class TelegramRuntime:
                 )
 
             try:
+                if self.research:
+                    archive = await self.store.db.one(
+                        "SELECT r.result,r.access_version FROM research_runs r JOIN outbox o "
+                        "ON o.job_id=r.job_id WHERE o.id=? AND r.mode='archive'", (item["id"],)
+                    )
+                    if archive:
+                        import json
+
+                        from zarya.archive_research import visible
+
+                        if not await visible(
+                            bot_id, item["chat_id"], archive[1], json.loads(archive[0] or "{}"),
+                        ):
+                            await record("failed", "archive_changed")
+                            return True
                 self.api_calls += 1
                 async with asyncio.timeout(12):
                     if item.get("action") == "reaction":

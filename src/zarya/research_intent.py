@@ -156,6 +156,14 @@ def speaker_text(message: dict[str, Any], *, limit: int | None = 4000) -> str:
     )
 
 
+def archive_command(message: dict[str, Any]) -> re.Match[str] | None:
+    if not message.get("text") or any(message.get(k) for k in (
+        "photo","voice","video","video_note","audio","document","animation","sticker",
+    )):
+        return None
+    return re.match(r"^/archive(?:@(\w+))?(?=\s|$)",speaker_text(message), re.I)
+
+
 def blocks_external(message: dict[str, Any]) -> bool:
     return bool(OPT_OUT.search(speaker_text(message, limit=None)))
 

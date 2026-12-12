@@ -179,6 +179,14 @@ class ResearchEngine:
         if blocks_external(message):
             return False, None
         question = str(message.get("text") or message.get("caption") or "")[:4000]
+        from zarya import archive_research
+
+        if await archive_research.prepare(
+            conn, job, bot, chat, grant, scope, message, selected,
+            [{"message_id": message["message_id"], "event_id": event}], version,
+            settings.research_model, settings.research_reasoning,
+        ):
+            return True, None
         selected_urls = urls(message, skip_navigation=True)
         speaker_links = bool(selected_urls)
         direct_web_page = bool(selected_urls) and all(map(ordinary_web_page, selected_urls))
@@ -389,7 +397,7 @@ class ResearchEngine:
             "id": research_id,
             "state": run[0],
             "mode": run[1],
-            "provided_post": run[2],
+            "provided_post": "" if run[1] == "archive" else run[2],
             "sources": [
                 source for source in json.loads(run[3]) if not source.get("candidate_only")
             ],
@@ -482,6 +490,11 @@ class ResearchEngine:
 
     async def execute(self, work: dict[str, Any]) -> None:
         started = time.monotonic()
+        if work["mode"] == "archive":
+            from zarya import archive_research
+
+            await archive_research.execute(self, work)
+            return
         work["phase"] = INITIAL
         work["can_followup"] = False
         sources: list[dict[str, Any]] = []

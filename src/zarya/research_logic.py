@@ -381,6 +381,16 @@ def research_answer_text(text: str, research: dict[str, Any], show_links: bool) 
     from zarya.research_plan import SOURCE_KINDS
     from zarya.x_post import add_coverage_notice
 
+    if research.get("mode") == "archive":
+        from zarya.archive_research import UNAVAILABLE
+
+        analysis = research.get("analysis") or {}
+        if analysis.get("notice") or not analysis.get("selection"):
+            return str(analysis.get("notice") or UNAVAILABLE)
+        archive_sources = [item for source in research.get("sources", [])
+                           for item in (source, *source.get("reposts", []))]
+        answer = evidence_text(text, archive_sources, show_links)
+        return str(analysis["summary"]) + "\n\n" + answer
     sources = reply_sources(research) if show_links else research.get("sources", [])
     lookup = (research.get("analysis") or {}).get("source_lookup") or {}
     selected = next(

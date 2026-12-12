@@ -233,6 +233,8 @@ async def valid_snapshot(
     if read is None:
         with MemoryRead(conn) as read:
             return await valid_snapshot(conn, bot, snapshot, depth=depth, read=read)
+    if depth and (snapshot.get("research") or {}).get("mode") == "archive":
+        return False
     if depth > 8 or snapshot.get("invalidated"):
         return False
     if snapshot.get("reply_research_ids"):
