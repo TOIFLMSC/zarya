@@ -10,6 +10,9 @@ from pathlib import Path
 from typing import Any
 
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
+AUDIO_KINDS = {"voice", "audio"}
+FORMAT_WHITELIST = "ogg,mov,matroska,webm,gif,wav,mp3,flac,aac"
+FORMATS = {*FORMAT_WHITELIST.split(","), "mp4"}
 
 
 def frame_times(duration: float, maximum: int, frame_rate: float = 25) -> list[float]:
@@ -90,7 +93,7 @@ class MediaProcessor:
                     "-protocol_whitelist",
                     "file",
                     "-format_whitelist",
-                    "ogg,mov,matroska,webm,gif,wav,mp3",
+                    FORMAT_WHITELIST,
                     "-show_entries",
                     "format=duration,format_name:stream=codec_type,width,height,duration,avg_frame_rate",
                     "-of",
@@ -99,18 +102,16 @@ class MediaProcessor:
                 )
                 probe = json.loads(raw)
                 formats = set(probe.get("format", {}).get("format_name", "").split(","))
-                if not formats.intersection(
-                    {"ogg", "mov", "mp4", "matroska", "webm", "gif", "wav", "mp3"}
-                ):
+                if not formats.intersection(FORMATS):
                     raise ValueError("media_format")
                 duration = float(probe.get("format", {}).get("duration", 0))
-                maximum = limits["voice"] if kind == "voice" else limits["video"]
+                maximum = limits["voice"] if kind in AUDIO_KINDS else limits["video"]
                 if not math.isfinite(duration) or duration <= 0 or duration > maximum + 0.1:
                     raise ValueError("duration_limit")
                 streams = probe.get("streams", [])
                 video = next((s for s in streams if s.get("codec_type") == "video"), None)
                 audio = any(s.get("codec_type") == "audio" for s in streams)
-                if kind != "voice" and not video:
+                if kind not in AUDIO_KINDS and not video:
                     raise ValueError("missing_video")
                 if video and (
                     int(video.get("width", 0)) * int(video.get("height", 0)) > 16_000_000
@@ -126,12 +127,12 @@ class MediaProcessor:
                     "-protocol_whitelist",
                     "file",
                     "-format_whitelist",
-                    "ogg,mov,matroska,webm,gif,wav,mp3",
+                    FORMAT_WHITELIST,
                     "-i",
                     str(source),
                 )
                 frames = []
-                if video and kind != "voice":
+                if video and kind not in AUDIO_KINDS:
                     numerator, denominator = video.get("avg_frame_rate", "25/1").split("/")
                     rate = float(numerator) / float(denominator) if float(denominator) else 25
                     # The container may include an audio tail beyond the last video frame.
@@ -207,10 +208,13 @@ class MediaProcessor:
                         "sampling": "uniform_2s_capped_endpoints",
                         "audio_signal": signal,
                         "audio_intervals": [],
-                        "note": "Выбранные кадры в хронологическом порядке; "
-                        "отметки приблизительны. "
-                        "Промежутки между кадрами не просмотрены. "
-                        "Распознавание речи может содержать ошибки.",
+                        "note": (
+                            "Распознавание речи может содержать ошибки."
+                            if kind in AUDIO_KINDS else
+                            "Выбранные кадры в хронологическом порядке; отметки приблизительны. "
+                            "Промежутки между кадрами не просмотрены. "
+                            "Распознавание речи может содержать ошибки."
+                        ),
                     },
                 }
         finally:

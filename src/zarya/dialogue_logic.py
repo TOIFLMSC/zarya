@@ -6,7 +6,7 @@ from typing import Any
 
 from zarya.models import Settings
 from zarya.prompts import DEFAULT_PROMPTS, PromptBundle
-from zarya.telegram_content import content_text, forwarded
+from zarya.telegram_content import ATTACHMENT_KINDS, content_text, document_kind, forwarded
 
 # SQL predicate for a job aliased as j. An explicit group reply has its own
 # target even when Telegram supplies no forum topic to separate reply branches.
@@ -28,11 +28,9 @@ NEWER_JOB = "n.id>j.id AND COALESCE(json_extract(n.payload,'$.original_job_id'),
 
 def message_text(message: dict[str, Any]) -> str:
     text = content_text(message, 4000)
-    media = [
-        kind
-        for kind in ("photo", "voice", "video", "video_note", "sticker", "animation")
-        if message.get(kind)
-    ]
+    media = [kind for kind in ATTACHMENT_KINDS if message.get(kind)]
+    if not media and message.get("document"):
+        media.append(document_kind(message) or "document")
     if media:
         text += "\n[Вложение: " + ", ".join(media) + "; содержимое пока не распознано]"
     return text[:4000]

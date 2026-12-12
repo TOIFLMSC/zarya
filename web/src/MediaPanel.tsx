@@ -12,6 +12,7 @@ import { PhotoResult } from "./PhotoResult";
 const kinds: Record<string, string> = {
   photo: "Фото",
   voice: "Голосовое",
+  audio: "Аудиофайл",
   video: "Видео",
   video_note: "Кружочек",
   animation: "GIF / анимация",
@@ -201,14 +202,14 @@ export function MediaPanel({ onUnauthorized }: { onUnauthorized: () => void }) {
                 {list.model}.
               </p>
               <p>
-                Голосовые до {duration(list.limits.voice)}, видео до{" "}
+                Голосовые и аудио до {duration(list.limits.voice)}, видео до{" "}
                 {duration(list.limits.video)} · до {list.limits.frames} кадров ·
                 20 МиБ · до {list.limits.items} вложений на запрос.
               </p>
               <p>
-                Фото пополняют контекст автоматически; речь и видео разбираются
-                по обращению. Открытие результата не запускает повторный платный
-                анализ.
+                Обычные фото пополняют контекст автоматически. Файлы, речь и
+                видео разбираются по обращению. Открытие результата не запускает
+                повторный платный анализ.
               </p>
             </details>
             {(!list.photo_configured ||

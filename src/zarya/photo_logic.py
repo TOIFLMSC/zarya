@@ -9,6 +9,7 @@ import aiosqlite
 
 from zarya.models import Settings
 from zarya.source_material import visual_sizes
+from zarya.telegram_content import document_kind
 
 PHOTO_REASONING = "high"
 PROCESSING_VERSION = "vision-v3-auto-high-jpeg2048-alpha-white"
@@ -44,13 +45,10 @@ async def admit(
     addressed_source: bool = False,
 ) -> tuple[int | None, int | None, bool]:
     """Return batch, existing album job, and whether a new answer job may be made."""
-    if message.get("sticker") and not addressed_source and not edited:
+    lazy_image = bool(message.get("sticker")) or document_kind(message) == "photo"
+    if lazy_image and not addressed_source and not edited:
         return None, None, True
-    if (
-        settings.media_enabled
-        and not (message.get("photo") or message.get("sticker"))
-        and not edited
-    ):
+    if settings.media_enabled and not (message.get("photo") or lazy_image) and not edited:
         return None, None, True
     async with conn.execute(
         "SELECT DISTINCT b.id,b.leader_job_id FROM photo_batches b JOIN photo_items i "
@@ -109,7 +107,7 @@ async def admit(
                 (batch,),
             )
     sizes = visual_sizes(message)
-    if message.get("sticker") and not addressed_source:
+    if lazy_image and not addressed_source:
         sizes = []
     if not sizes or not settings.photo_enabled or not settings.dialogue_enabled:
         return None, None, True

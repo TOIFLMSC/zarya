@@ -11,7 +11,13 @@ from zarya.dialogue_logic import explicit_reply, topic_id
 from zarya.memory_read import MemoryRead
 from zarya.research_intent import QUESTION, expects_post_comment, speaker_text, usable_post_text
 from zarya.research_logic import urls
-from zarya.telegram_content import content_text, extract_content, forwarded
+from zarya.telegram_content import (
+    ATTACHMENT_KINDS,
+    content_text,
+    document_kind,
+    extract_content,
+    forwarded,
+)
 
 FORWARD_QUESTION_WAIT = 2.0
 FORWARD_QUESTION_FRESH = 10.0
@@ -178,6 +184,8 @@ async def preceding_forward_question(
 def visual_sizes(message: dict[str, Any]) -> list[dict[str, Any]]:
     if message.get("photo"):
         return list(message["photo"])
+    if document_kind(message) == "photo":
+        return [message["document"]]
     sticker = message.get("sticker")
     if sticker:
         if not sticker.get("is_animated") and not sticker.get("is_video"):
@@ -194,7 +202,7 @@ def visual_sizes(message: dict[str, Any]) -> list[dict[str, Any]]:
 def describe(message: dict[str, Any]) -> dict[str, Any]:
     text, incomplete = extract_content(message)
     attachments = []
-    for kind in ("photo", "video", "animation", "video_note", "voice", "sticker"):
+    for kind in ATTACHMENT_KINDS:
         if message.get(kind):
             attachments.append(
                 {
@@ -211,6 +219,10 @@ def describe(message: dict[str, Any]) -> dict[str, Any]:
                     else "unavailable",
                 }
             )
+    if not attachments and message.get("document"):
+        attachments.append(
+            {"kind": document_kind(message) or "document", "coverage": "unavailable"}
+        )
     return {
         "message_id": message["message_id"],
         "text": text,
@@ -383,9 +395,8 @@ async def resolve(
     own_material = bool(
         forwarded(message)
         or message.get("rich_message")
-        or visual_sizes(message)
         or urls(message)
-        or any(message.get(k) for k in ("video", "animation", "voice", "video_note", "sticker"))
+        or any(message.get(k) for k in (*ATTACHMENT_KINDS, "document"))
     )
     reply = explicit_reply(message)
     target_id: int | None
@@ -415,10 +426,7 @@ async def resolve(
                 forwarded(original)
                 or original.get("rich_message")
                 or urls(original)
-                or any(
-                    original.get(k)
-                    for k in ("photo", "video", "animation", "voice", "video_note", "sticker")
-                )
+                or any(original.get(k) for k in (*ATTACHMENT_KINDS, "document"))
             )
             if not post_source and not forwarded(original) and (
                 not chat.startswith("-") or result["via_assistant"]

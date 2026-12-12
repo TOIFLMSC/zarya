@@ -23,7 +23,7 @@ const money = (n: number | null | undefined) =>
   n == null ? "Неизвестно" : `$${n.toFixed(6)}`;
 const limitations: Record<string, string> = {
   file_size: "Файл превышает 20 МиБ",
-  duration_limit: "Ролик превышает установленную длительность",
+  duration_limit: "Файл превышает установленную длительность",
   request_media_limit: "В одном запросе обрабатывается до трёх вложений",
   tools_unavailable: "FFmpeg или ffprobe недоступен",
   not_configured: "Модель не подключена",
@@ -63,8 +63,9 @@ export function MediaResult({ detail }: { detail: MediaDetail }) {
       <h3>Что обработано</h3>
       <p>
         Длительность:{" "}
-        {detail.duration == null ? "Неизвестно" : time(detail.duration)} ·
-        кадров: {detail.frames.length}
+        {detail.duration == null ? "Неизвестно" : time(detail.duration)}
+        {detail.kind !== "audio" && detail.kind !== "voice" &&
+          ` · кадров: ${detail.frames.length}`}
       </p>
       <p>
         Речь:{" "}

@@ -233,6 +233,8 @@ class ResearchEngine:
                         "animation": "GIF",
                         "video_note": "Кружочек",
                         "voice": "Голосовое",
+                        "audio": "Аудиофайл",
+                        "document": "Файл",
                         "sticker": "Стикер",
                     }[attachment["kind"]]
                     coverage = {

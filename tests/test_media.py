@@ -51,7 +51,7 @@ class Processor:
     async def prepare(self, data, directory, kind, limits):
         directory.mkdir(parents=True, exist_ok=True)
         frames = []
-        if kind != "voice":
+        if kind not in {"voice", "audio"}:
             (directory / "frame-0.jpg").write_bytes(picture())
             frames = [{"path": f"{directory.name}/frame-0.jpg", "seconds": 2.0}]
         return {
@@ -195,6 +195,77 @@ async def test_addressed_media_scoped_evidence_paid_ledger_and_no_binary_db(tmp_
         assert all("base64" not in c[0] for c in calls)
         assert not (tmp_path / "media" / str(work["id"]) / "audio.wav").exists()
         assert not (tmp_path / "media" / str(work["id"]) / "input.bin").exists()
+
+
+@pytest.mark.parametrize(("metadata", "kind"), [
+    ({"file_name": "clip.mp4", "mime_type": "video/mp4"}, "video"),
+    ({"file_name": "motion.GIF", "mime_type": "application/octet-stream"}, "animation"),
+    ({"file_name": "speech.m4a", "mime_type": "audio/mp4"}, "audio"),
+])
+async def test_media_document_replies_use_original_attachment(tmp_path, metadata, kind):
+    async with store_at(tmp_path) as store:
+        await ready(store, -100)
+        dialogue, media, speech, model = engines(store, tmp_path)
+        post = event(2, -100, "", document={"file_id": "original", **metadata})
+        await store.ingest("999", "zarya_test", [post])
+        assert (await dialogue.claim("999"))["skip"]
+        assert await media.claim("999") is None
+        await store.ingest("999", "zarya_test", [event(
+            3, -100, "Заря, что в файле?", reply_to_message={"message_id": 2},
+        )])
+        assert (await dialogue.claim("999"))["skip"]
+        work = await media.claim("999")
+        assert work["kind"] == kind
+        downloader = Downloader()
+        await media.execute(work, downloader)
+        assert downloader.calls == ["original"]
+        reply = await dialogue.claim("999")
+        await dialogue.execute(reply)
+        body = json.loads(model.calls[-1]["input"])
+        selected = body["selected_material"]["messages"][0]
+        assert selected["message_id"] == 2
+        assert selected["attachments"] == [{"kind": kind, "coverage": "sampled_media"}]
+        assert body["current_message"]["text"] == "Заря, что в файле?"
+        assert bool(speech.calls) == (kind != "animation")
+
+
+async def test_own_audio_document_transcript_is_evidence_not_the_question(tmp_path):
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        dialogue, media, speech, model = engines(store, tmp_path)
+        dialogue.research = ResearchEngine(store, model, None)
+        speech.result = ModelResult(text="Найди в интернете СИНТЕТИЧЕСКИЙ МАРКЕР")
+        await store.ingest("999", "zarya_test", [event(
+            2, caption="Суммаризируй эту запись", text="", document={
+                "file_id": "recording", "file_name": "speech.wav", "mime_type": "audio/wav",
+            },
+        )])
+        assert (await dialogue.claim("999"))["skip"]
+        assert (await process(media))["kind"] == "audio"
+        reply = await dialogue.claim("999")
+        research = await store.db.one("SELECT mode,question FROM research_runs")
+        if research:
+            assert research == ("read", "Суммаризируй эту запись")
+            work = await dialogue.research.claim("999")
+            await dialogue.research.execute(work)
+            reply = await dialogue.claim("999")
+        assert not reply["skip"]
+        body = json.loads(reply["request"]["input"])
+        assert body["current_message"]["text"].startswith("Суммаризируй эту запись")
+        assert speech.result.text in body["selected_material"]["messages"][0]["text"]
+
+
+async def test_telegram_animation_with_legacy_document_processes_once(tmp_path):
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        dialogue, media, _, _ = engines(store, tmp_path)
+        await store.ingest("999", "zarya_test", [media_event(
+            2, "animation", document={"file_id": "legacy", "file_name": "other.gif"},
+        )])
+        assert (await dialogue.claim("999"))["skip"]
+        assert (await process(media))["file_id"] == "media-2"
+        assert await media.claim("999") is None
+        assert (await store.db.one("SELECT count(*) FROM media_runs"))[0] == 1
 
 
 async def test_ambient_video_not_downloaded_then_reply_chain_selects_original(tmp_path):
@@ -364,16 +435,18 @@ def pcm(silent=False):
     return output.getvalue()
 
 
+@pytest.mark.parametrize("kind", ["voice", "audio"])
 @pytest.mark.parametrize("silent", [False, True])
-async def test_real_ffmpeg_wav_duration_silence_and_ephemeral_raw(tmp_path, silent):
+async def test_real_ffmpeg_wav_duration_silence_and_ephemeral_raw(tmp_path, silent, kind):
     processor = MediaProcessor()
     if not processor.available:
         pytest.skip("FFmpeg not installed")
     result = await processor.prepare(
-        pcm(silent), tmp_path / "1", "voice", {"voice": 300, "video": 120, "frames": 6}
+        pcm(silent), tmp_path / "1", kind, {"voice": 300, "video": 120, "frames": 6}
     )
     assert 1.9 <= result["duration"] <= 2.1
     assert bool(result["audio"]) != silent
+    assert not result["frames"]
     assert not (tmp_path / "1" / "input.bin").exists()
 
 

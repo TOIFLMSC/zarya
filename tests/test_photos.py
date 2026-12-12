@@ -97,6 +97,162 @@ async def analyze(engine, transport):
     return work
 
 
+async def test_large_png_document_from_old_reply_uses_original_and_stays_lazy(tmp_path):
+    output = io.BytesIO()
+    Image.new("RGB", (1800, 1300), "red").save(output, "PNG", compress_level=0)
+    assert len(output.getvalue()) > MAX_BYTES
+    async with store_at(tmp_path) as store:
+        await ready(store, -100)
+        model = VisionModel()
+        dialogue = DialogueEngine(store, model)
+        dialogue.photos = photos = PhotoEngine(store, model, tmp_path)
+        source = event(2, -100, "", document={
+            "file_id": "original", "file_name": "screen.png", "mime_type": "image/png",
+            "file_size": len(output.getvalue()), "thumbnail": {"file_id": "preview"},
+        })
+        other = event(3, -100, "", document={"file_id": "other", "file_name": "other.png"})
+        await store.ingest("999", "zarya_test", [source, other])
+        assert await photos.claim("999") is None
+        while await dialogue.claim("999"):
+            pass
+        await store.ingest("999", "zarya_test", [event(
+            4, -100, "Заря, что на скрине?", reply_to_message={"message_id": 2},
+        )])
+        assert (await dialogue.claim("999"))["skip"]
+        transport = DocumentPhotoTransport(output.getvalue())
+        await analyze(photos, transport)
+        assert transport.downloads == ["original"]
+        reply = await dialogue.claim("999")
+        assert reply["reply_id"] == 4 and len(reply["snapshot"]["photo_refs"]) == 1
+        await dialogue.execute(reply)
+        data = model.calls[-1]["input"]
+        assert any(block.get("type") == "input_image" for block in data[0]["content"])
+        assert (await store.db.one("SELECT state FROM photo_batches"))[0] == "completed"
+        assert await photos.claim("999") is None
+
+
+@pytest.mark.parametrize("mime", ["image/png", "application/zip"])
+async def test_invalid_or_unsupported_photo_document_never_reaches_vision(tmp_path, mime):
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = VisionModel()
+        dialogue = DialogueEngine(store, model)
+        dialogue.photos = photos = PhotoEngine(store, model, tmp_path)
+        await store.ingest("999", "zarya_test", [event(
+            2, text="", caption="Что в файле?", document={
+                "file_id": "file", "file_name": "file.png", "mime_type": mime,
+            },
+        )])
+        work = await dialogue.claim("999")
+        if mime == "image/png":
+            assert work["skip"]
+            transport = DocumentPhotoTransport(b"not an image")
+            await analyze(photos, transport)
+            assert transport.downloads == ["file"]
+            work = await dialogue.claim("999")
+        assert not work["skip"]
+        assert await photos.claim("999") is None
+        assert not model.calls and not work["snapshot"]["photo_refs"]
+
+
+class DocumentPhotoTransport(PhotoTransport):
+    async def download_media(self, file_id):
+        return await self.download_photo(file_id)
+
+
+def image_document(number, *, album=None, caption="", file="document"):
+    fields = {"media_group_id": album} if album else {}
+    return event(number, -100, "", caption=caption, document={
+        "file_id": file, "file_name": "screen.png", "mime_type": "image/png",
+    }, **fields)
+
+
+@pytest.mark.parametrize("during_download", [False, True])
+async def test_withdrawn_document_question_stops_processing_and_allows_new_request(
+    tmp_path, during_download,
+):
+    async with store_at(tmp_path) as store:
+        await ready(store, -100)
+        model = VisionModel()
+        dialogue = DialogueEngine(store, model)
+        dialogue.photos = photos = PhotoEngine(store, model, tmp_path)
+        target = {"message_id": 2}
+        await store.ingest("999", "zarya_test", [image_document(2)])
+        assert (await dialogue.claim("999"))["skip"]
+        await store.ingest("999", "zarya_test", [event(
+            3, -100, "Заря, что на скрине?", reply_to_message=target,
+        )])
+        assert (await dialogue.claim("999"))["skip"]
+        transport = DocumentPhotoTransport()
+        task = None
+        if during_download:
+            transport.release = asyncio.Event()
+            work = await photos.claim("999")
+            task = asyncio.create_task(photos.execute(work, transport))
+            await asyncio.wait_for(transport.entered.wait(), 2)
+        edited = event(4, -100, "@other отбой", reply_to_message=target, entities=[
+            {"type": "mention", "offset": 0, "length": 6},
+        ])["message"]
+        edited["message_id"] = 3
+        await store.ingest("999", "zarya_test", [{"update_id": 4, "edited_message": edited}])
+        if task:
+            transport.release.set()
+            await asyncio.wait_for(task, 2)
+        else:
+            work = await photos.claim("999")
+            if work and not work.get("skip"):
+                await photos.execute(work, transport)
+            assert transport.downloads == []
+        assert not model.calls
+        assert await store.db.one("SELECT 1 FROM model_calls") is None
+        assert (await store.db.one("SELECT state FROM photo_batches"))[0] == "cancelled"
+        assert (await dialogue.claim("999"))["skip"]  # edit addressed to another person
+        await store.ingest("999", "zarya_test", [event(
+            5, -100, "Заря, теперь глянь на скрин", reply_to_message=target,
+        )])
+        assert (await dialogue.claim("999"))["skip"]
+        await analyze(photos, DocumentPhotoTransport())
+        reply = await dialogue.claim("999")
+        assert reply["reply_id"] == 5 and len(reply["snapshot"]["photo_refs"]) == 1
+
+
+async def test_edit_then_reply_reassembles_every_image_document_in_album(tmp_path):
+    async with store_at(tmp_path) as store:
+        await ready(store, -100)
+        model = VisionModel()
+        dialogue = DialogueEngine(store, model)
+        dialogue.photos = photos = PhotoEngine(store, model, tmp_path)
+        await store.ingest("999", "zarya_test", [
+            image_document(2, album="a", file="one"), image_document(3, album="a", file="two"),
+        ])
+        while await dialogue.claim("999"):
+            pass
+        await store.ingest("999", "zarya_test", [event(
+            4, -100, "Заря, что на скринах?", reply_to_message={"message_id": 2},
+        )])
+        assert (await dialogue.claim("999"))["skip"]
+        transport = DocumentPhotoTransport()
+        await analyze(photos, transport)
+        old = await dialogue.claim("999")
+        await dialogue.execute(old)
+        assert transport.downloads == ["one", "two"]
+        edited = image_document(5, album="a", caption="Новая подпись", file="two")["message"]
+        edited["message_id"] = 3
+        await store.ingest("999", "zarya_test", [{"update_id": 5, "edited_message": edited}])
+        while work := await dialogue.claim("999"):
+            if not work["skip"]:
+                await dialogue.execute(work)
+        await store.ingest("999", "zarya_test", [event(
+            6, -100, "Заря, глянь снова", reply_to_message={"message_id": 2},
+        )])
+        assert (await dialogue.claim("999"))["skip"]
+        transport.downloads.clear()
+        await analyze(photos, transport)
+        fresh = await dialogue.claim("999")
+        assert transport.downloads == ["one", "two"]
+        assert [ref["message_id"] for ref in fresh["snapshot"]["photo_refs"]] == [2, 3]
+
+
 async def test_private_album_one_answer_originals_and_no_base64_in_database(tmp_path):
     async with store_at(tmp_path) as s:
         await ready(s)

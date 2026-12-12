@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from zarya.media_analysis import VideoObservation
 from zarya.media_logic import current_dependency, current_job, purge, purge_analysis, valid
-from zarya.media_processing import MAX_MEDIA_BYTES, MediaProcessor
+from zarya.media_processing import AUDIO_KINDS, MAX_MEDIA_BYTES, MediaProcessor
 from zarya.memory_logic import admit as admit_memory
 from zarya.models import Settings
 from zarya.openai_adapter import (
@@ -24,10 +24,11 @@ from zarya.openai_adapter import (
 )
 from zarya.photos import image_part
 from zarya.source_material import accepted
+from zarya.telegram_content import document_kind
 from zarya.telegram_store import TelegramStore, row, stamp
 
 VERSION = "telegram-media-v2"
-KINDS = ("voice", "video", "video_note", "animation")
+KINDS = ("voice", "video", "video_note", "animation", "audio")
 
 
 class MediaDownloader(Protocol):
@@ -67,10 +68,11 @@ class MediaEngine:
             if not source:
                 continue
             event, message = source
-            kind = next((k for k in KINDS if message.get(k)), None)
-            if not kind:
+            native = next((k for k in KINDS if message.get(k)), None)
+            kind = native or document_kind(message)
+            if kind not in KINDS:
                 continue
-            attachment = message[kind]
+            attachment = message[native or "document"]
             existing = await row(
                 conn,
                 "SELECT id,state FROM media_runs WHERE bot_id=? AND "
@@ -100,7 +102,7 @@ class MediaEngine:
                     if attachment.get("file_size", 0) > MAX_MEDIA_BYTES
                     else "duration_limit"
                     if attachment.get("duration", 0)
-                    > limits["voice" if kind == "voice" else "video"]
+                    > limits["voice" if kind in AUDIO_KINDS else "video"]
                     else "tools_unavailable"
                     if not self.processor.available
                     else "not_configured"
@@ -204,7 +206,7 @@ class MediaEngine:
                 )
                 return {"skip": True}
             context: dict[str, Any] = {}
-            if item[1] != "voice":
+            if item[1] not in AUDIO_KINDS:
                 dependency = await current_job(conn, item[0])
                 assert dependency
                 update = json.loads(dependency[2])
@@ -490,7 +492,7 @@ class MediaEngine:
                         if result.error == "stale_request"
                         else "vision_" + result.state
                     )
-            if work["kind"] == "voice" and not prepared["audio"]:
+            if work["kind"] in AUDIO_KINDS and not prepared["audio"]:
                 errors.append(
                     "low_audio_signal"
                     if prepared["coverage"]["audio_signal"] == "low_signal"

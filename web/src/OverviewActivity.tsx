@@ -12,7 +12,7 @@ const periods = [
 
 const attachmentTypes = [
   { kind: "photo", label: "Фото" },
-  { kind: "voice", label: "Голосовые" },
+  { kind: "voice", label: "Голосовые и аудио" },
   { kind: "video", label: "Видео" },
   { kind: "video_note", label: "Кружки" },
   { kind: "animation", label: "GIF" },
