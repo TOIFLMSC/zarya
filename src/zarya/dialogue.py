@@ -1312,7 +1312,7 @@ class DialogueEngine:
                 allowed = False
                 result.error = "context_changed"
             if allowed and self.memory:
-                allowed = await self.memory.valid(conn, work["bot_id"], work["snapshot"])
+                allowed = await self.memory.epoch_current(conn, work["bot_id"], work["snapshot"])
                 if not allowed:
                     result.error = "memory_changed"
             allowed = allowed and await media_refs_valid(
@@ -1536,7 +1536,9 @@ class DialogueEngine:
             or access[2] in {"left", "kicked", "migrated"}
         ):
             return False
-        if self.memory and not await self.memory.valid(conn, work["bot_id"], work["snapshot"]):
+        if self.memory and not await self.memory.epoch_current(
+            conn, work["bot_id"], work["snapshot"]
+        ):
             return False
         if not await source_valid(
             conn,
@@ -1621,8 +1623,6 @@ class DialogueEngine:
         )
         timings.add_duration(work.setdefault("timings", {}), "prepare_local_ms", local_start)
         budget["stage"] = "final"
-        if not await self.save_budget(work, budget):
-            return "context_changed"
         error = None
         if budget["state"] == "unverified":
             error = "budget_unverified"
@@ -2294,10 +2294,12 @@ class DialogueEngine:
                     and not await self.research.valid(conn, saved["research_id"])
                 ):
                     raise ValueError("Источник изменился; повторение недоступно")
-                if self.memory and not await self.memory.valid(conn, original["bot_id"], saved):
-                    raise ValueError("Память изменилась; повторение недоступно")
                 from zarya.memory_context import valid_snapshot
 
+                if self.memory and not await self.memory.epoch_current(
+                    conn, original["bot_id"], saved
+                ):
+                    raise ValueError("Память изменилась; повторение недоступно")
                 if not await valid_snapshot(conn, original["bot_id"], saved):
                     raise ValueError("Контекст изменился; повторение недоступно")
                 cursor = await conn.execute(

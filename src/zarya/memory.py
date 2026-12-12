@@ -672,12 +672,15 @@ class MemoryEngine:
         )
         return result, version
 
+    async def epoch_current(
+        self, conn: aiosqlite.Connection, bot: str, snapshot: dict[str, Any]
+    ) -> bool:
+        return "memory_epoch" not in snapshot or await epoch(conn, bot) == snapshot["memory_epoch"]
+
     async def valid(self, conn: aiosqlite.Connection, bot: str, snapshot: dict[str, Any]) -> bool:
         return (
             not snapshot.get("invalidated")
-            and (
-                "memory_epoch" not in snapshot or await epoch(conn, bot) == snapshot["memory_epoch"]
-            )
+            and await self.epoch_current(conn, bot, snapshot)
             and await valid_snapshot(conn, bot, snapshot)
         )
 

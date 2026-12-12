@@ -463,7 +463,9 @@ async def test_poll_timing_includes_gate_wait_before_acknowledgement(tmp_path):
 
     async with store_at(tmp_path) as store:
         await store.db.create_admin("test-hash")
-        transport = ControlledTransport([event(1, text="test-only content")])
+        transport = ControlledTransport([
+            event(1, text="test-only content"), event(1), event(2, text="second update"),
+        ])
         runtime = TelegramRuntime(store, transport=transport)
         runtime.start()
         try:
@@ -476,10 +478,13 @@ async def test_poll_timing_includes_gate_wait_before_acknowledgement(tmp_path):
                 assert await store.db.one("SELECT id FROM events") is None
                 assert runtime.status().get("last_ingest") is None
             await asyncio.wait_for(next_poll.wait(), timeout=2)
-            assert transport.offsets == [None, 2]
-            assert await store.db.one("SELECT update_id FROM events") == (1,)
+            assert transport.offsets == [None, 3]
+            assert (await store.db.one("SELECT COUNT(*) FROM events"))[0] == 2
             observed = runtime.status()["last_ingest"]
-            assert observed["updates"] == 1
+            assert observed["updates"] == 3
+            assert observed["events_written"] == 2
+            assert 0 <= observed["event_write_ms"] <= observed["last_event_write_ms"]
+            assert observed["last_event_write_ms"] <= observed["transaction_ms"]
             assert observed["gate_wait_ms"] > 0
             assert observed["poll_to_commit_ms"] >= observed["gate_wait_ms"]
             assert observed["event_write_ms"] <= observed["transaction_ms"]

@@ -417,6 +417,7 @@ class TelegramStore:
             if measured is not None:
                 measured["gate_wait_ms"] = (gate_acquired - started) * 1000
                 measured["writer_wait_ms"] = (transaction_started - gate_acquired) * 1000
+                measured["events_written"] = 0
             for update in updates:
                 update_id = int(update["update_id"])
                 cursor = await conn.execute(
@@ -425,10 +426,13 @@ class TelegramStore:
                     "VALUES (?,?,'{}',?,'ignored')",
                     (bot_id, update_id, stamp()),
                 )
-                if measured is not None and "event_write_ms" not in measured:
-                    measured["event_write_ms"] = (time.perf_counter() - transaction_started) * 1000
                 if cursor.rowcount != 1:
                     continue
+                if measured is not None:
+                    written = (time.perf_counter() - transaction_started) * 1000
+                    measured.setdefault("event_write_ms", written)
+                    measured["last_event_write_ms"] = written
+                    measured["events_written"] += 1
                 query = update.get("callback_query")
                 if vpn and query and str(query.get("data", "")).startswith(CALLBACK):
                     answers.append((str(query["id"]), await vpn.callback(conn, bot_id, query)))
