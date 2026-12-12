@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 from test_dialogue import FakeModel, drain
@@ -189,7 +190,12 @@ async def test_multiple_tasks_and_topic_selection_and_closure(tmp_path):
             "WHERE d.message_id=7"
         )
         async with store.db.transaction() as conn:
-            await conn.execute("UPDATE outbox SET next_attempt=0 WHERE id=?", (outbox_id,))
+            # Only the selected answer is due in this provenance fixture.
+            await conn.execute(
+                "UPDATE outbox SET next_attempt=CASE WHEN id=? THEN 0 ELSE ? END "
+                "WHERE state='pending'",
+                (outbox_id, time.time() + 60),
+            )
         outgoing = await store.claim_delivery(BOT)
         assert outgoing["id"] == outbox_id
         await store.delivery_result(outbox_id, "sent", message_id=90)

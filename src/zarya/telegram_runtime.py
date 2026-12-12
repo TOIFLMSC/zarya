@@ -480,10 +480,13 @@ class TelegramRuntime:
 
     async def media_worker(self, bot_id: str) -> None:
         assert self.media and self.transport
+        next_cleanup = 0.0
         try:
             while self.connection not in {"failed", "blocked"}:
                 signal = self._preparation.pending
-                await self.media.cleanup(bot_id)
+                if time.monotonic() >= next_cleanup:
+                    await self.media.cleanup(bot_id)
+                    next_cleanup = time.monotonic() + 1
                 work = await self.media.claim(bot_id)
                 if work and not work.get("skip"):
                     await self.media.execute(work, self.transport)
@@ -547,7 +550,8 @@ class TelegramRuntime:
         ):
             # Ambiguous sends keep their durable claim. Idempotent edits can retry.
             self.vpn_retry_at = time.monotonic() + 3
-        return False
+        # A failed or uncertain network attempt still consumes a sender turn.
+        return True
 
     async def generate(self, bot_id: str) -> None:
         assert self.dialogue is not None
