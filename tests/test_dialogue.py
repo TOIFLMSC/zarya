@@ -1009,6 +1009,59 @@ async def test_runtime_typing_reply_target_and_worker_shutdown(tmp_path):
         assert transport.closed and not runtime.tasks
 
 
+async def test_runtime_wakes_idle_dialogue_and_outbox_after_commits(tmp_path, monkeypatch):
+    idle_claim = asyncio.Event()
+    idle_sender = asyncio.Event()
+    incoming = asyncio.Event()
+    sent = asyncio.Event()
+
+    class Transport(FakeTransport):
+        async def updates(self, offset):
+            if offset == 2:
+                await incoming.wait()
+                return [event(2, text="Привет, Заря")]
+            await asyncio.Event().wait()
+
+        async def send(self, chat_id, text, thread_id, reply_id=None):
+            assert reply_id == 2
+            sent.set()
+            return await super().send(chat_id, text, thread_id, reply_id)
+
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        await store.db.create_admin("test-hash")
+        model = FakeModel()
+        engine = DialogueEngine(store, model)
+        runtime = TelegramRuntime(store, dialogue=engine, transport=Transport())
+        claim = engine.claim
+        deliver = runtime.deliver_one
+
+        async def track_claim(bot):
+            work = await claim(bot)
+            if not work:
+                idle_claim.set()
+            return work
+
+        async def track_sender(bot):
+            result = await deliver(bot)
+            if not result:
+                idle_sender.set()
+            return result
+
+        monkeypatch.setattr(engine, "claim", track_claim)
+        monkeypatch.setattr(runtime, "deliver_one", track_sender)
+        runtime.start()
+        try:
+            await asyncio.wait_for(idle_claim.wait(), 2)
+            await asyncio.wait_for(idle_sender.wait(), 2)
+            incoming.set()
+            # Below both fallback intervals. Events announce that the loops are already idle.
+            await asyncio.wait_for(sent.wait(), 0.6)
+            assert len(model.calls) == 1
+        finally:
+            await runtime.stop()
+
+
 async def test_nonforum_reply_thread_is_not_a_topic(tmp_path):
     async with store_at(tmp_path) as s:
         await s.ingest("999", "zarya_test", [event(1, -100)])

@@ -9,7 +9,7 @@ from test_dialogue import FakeModel, private_ready, run_one
 from test_participant_context import group_ready, human_event
 from test_telegram import FakeTransport, event, store_at
 
-from zarya import context_budget
+from zarya import context_budget, memory, memory_context
 from zarya.dialogue import DialogueEngine
 from zarya.openai_adapter import ModelResult, OpenAIAdapter, TokenCountResult
 from zarya.operations import Operations
@@ -58,6 +58,29 @@ async def test_normal_fast_path_preserves_full_wire_input_and_no_count(tmp_path)
         assert budget["provider_attempted"] and budget["state"] == "fits_estimate"
         assert model.calls[0]["truncation"] == "disabled"
         assert json.loads(model.calls[0]["input"])["current_message"]["text"] == "Привет, Заря"
+
+
+async def test_provenance_checked_once_at_each_dialogue_boundary(tmp_path, monkeypatch):
+    validate = memory_context.valid_snapshot
+    checks = []
+
+    async def record(conn, bot, snapshot, **kwargs):
+        if kwargs.get("read") is None:
+            checks.append(snapshot["incoming"]["message_id"])
+        return await validate(conn, bot, snapshot, **kwargs)
+
+    monkeypatch.setattr(memory_context, "valid_snapshot", record)
+    monkeypatch.setattr(memory, "valid_snapshot", record)
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        await store.ingest("999", "zarya_test", [event(2, text="Привет, Заря")])
+        model = Counter()
+        engine = DialogueEngine(store, model)
+        engine.memory = memory.MemoryEngine(store, model, tmp_path)
+        await run_one(engine)
+        # Initial preparation, generation boundary, and completion after the model.
+        assert checks == [2, 2, 2]
+        assert len(model.calls) == 1
 
 
 @pytest.mark.parametrize("delta", [-1, 0, 1])

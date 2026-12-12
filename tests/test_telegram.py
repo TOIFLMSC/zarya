@@ -2,6 +2,7 @@ import asyncio
 import json
 import time
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -463,7 +464,9 @@ async def test_poll_timing_includes_gate_wait_before_acknowledgement(tmp_path):
 
     async with store_at(tmp_path) as store:
         await store.db.create_admin("test-hash")
-        transport = ControlledTransport([event(1, text="test-only content")])
+        transport = ControlledTransport([
+            event(1, text="test-only content"), event(1), event(2, text="second update"),
+        ])
         runtime = TelegramRuntime(store, transport=transport)
         runtime.start()
         try:
@@ -476,16 +479,86 @@ async def test_poll_timing_includes_gate_wait_before_acknowledgement(tmp_path):
                 assert await store.db.one("SELECT id FROM events") is None
                 assert runtime.status().get("last_ingest") is None
             await asyncio.wait_for(next_poll.wait(), timeout=2)
-            assert transport.offsets == [None, 2]
-            assert await store.db.one("SELECT update_id FROM events") == (1,)
+            assert transport.offsets == [None, 3]
+            assert (await store.db.one("SELECT COUNT(*) FROM events"))[0] == 2
             observed = runtime.status()["last_ingest"]
-            assert observed["updates"] == 1
+            assert observed["updates"] == 3
+            assert observed["events_written"] == 2
+            assert 0 <= observed["event_write_ms"] <= observed["last_event_write_ms"]
+            assert observed["last_event_write_ms"] <= observed["transaction_ms"]
             assert observed["gate_wait_ms"] > 0
             assert observed["poll_to_commit_ms"] >= observed["gate_wait_ms"]
             assert observed["event_write_ms"] <= observed["transaction_ms"]
             assert all(isinstance(value, (int, float)) for value in observed.values())
         finally:
             await runtime.stop()
+
+
+async def test_vpn_attempt_error_respects_sender_pacing_after_wake(tmp_path, monkeypatch):
+    vpn_attempted = asyncio.Event()
+    telegram_attempted = asyncio.Event()
+    milestones = []
+
+    async def reject(bot, transport):
+        milestones.append(time.monotonic())
+        vpn_attempted.set()
+        raise TimeoutError()
+
+    async def send(bot):
+        milestones.append(time.monotonic())
+        telegram_attempted.set()
+        return True
+
+    async with store_at(tmp_path) as store:
+        runtime = TelegramRuntime(
+            store, transport=FakeTransport(), vpn=SimpleNamespace(deliver=reject),
+        )
+        runtime.connection = "connected"
+        monkeypatch.setattr(runtime, "deliver_one", send)
+        task = asyncio.create_task(runtime.work("999"))
+        try:
+            await asyncio.wait_for(vpn_attempted.wait(), 2)
+            runtime._delivery.notify()
+            await asyncio.wait_for(telegram_attempted.wait(), 2)
+            assert milestones[1] - milestones[0] >= 0.99
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_media_wake_checks_work_without_repeating_retention_cleanup(tmp_path):
+    probes = asyncio.Queue()
+    cleanups = 0
+    found = False
+    handled = asyncio.Event()
+
+    async def cleanup(bot):
+        nonlocal cleanups
+        cleanups += 1
+
+    async def claim(bot):
+        await probes.put(None)
+        return {"skip": False} if found and not handled.is_set() else None
+
+    async def execute(work, transport):
+        handled.set()
+
+    async with store_at(tmp_path) as store:
+        media = SimpleNamespace(cleanup=cleanup, claim=claim, execute=execute)
+        runtime = TelegramRuntime(store, transport=FakeTransport(), media=media)
+        task = asyncio.create_task(runtime.media_worker("999"))
+        try:
+            await asyncio.wait_for(probes.get(), 2)
+            for _ in range(3):
+                runtime._preparation.notify()
+                await asyncio.wait_for(probes.get(), 0.5)
+            found = True
+            runtime._preparation.notify()
+            await asyncio.wait_for(handled.wait(), 0.5)
+            assert cleanups == 1
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_telegram_api_auth_csrf_and_decision(tmp_path):

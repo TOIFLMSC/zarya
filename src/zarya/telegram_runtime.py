@@ -195,6 +195,23 @@ class AiogramTransport:
         return destination.getvalue()
 
 
+class QueueWake:
+    """Broadcast a committed change to consumers already checking or waiting."""
+
+    def __init__(self) -> None:
+        self.pending = asyncio.Event()
+
+    def notify(self) -> None:
+        self.pending.set()
+        self.pending = asyncio.Event()
+
+    @staticmethod
+    async def wait(signal: asyncio.Event, interval: float) -> None:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(interval):
+                await signal.wait()
+
+
 class TelegramRuntime:
     def __init__(
         self,
@@ -232,6 +249,8 @@ class TelegramRuntime:
         self.vpn_retry_at = 0.0
         self.api_calls = 0
         self.admin_ready = asyncio.Event()
+        self._preparation = QueueWake()
+        self._delivery = QueueWake()
 
     def start(self) -> None:
         if self.enabled and not self.tasks:
@@ -273,11 +292,13 @@ class TelegramRuntime:
         assert self.photos and self.transport
         try:
             while self.connection not in {"failed", "blocked"}:
+                signal = self._preparation.pending
                 work = await self.photos.claim(bot_id)
                 if work and not work.get("skip"):
                     await self.photos.execute(work, self.transport)
+                    self._preparation.notify()
                 if not work:
-                    await asyncio.sleep(0.2)
+                    await QueueWake.wait(signal, 0.2)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -309,11 +330,13 @@ class TelegramRuntime:
         assert self.research
         try:
             while self.connection not in {"failed", "blocked"}:
+                signal = self._preparation.pending
                 work = await self.research.claim(bot_id)
                 if work and not work.get("skip"):
                     await self.research.execute(work)
+                    self._preparation.notify()
                 if not work:
-                    await asyncio.sleep(0.3)
+                    await QueueWake.wait(signal, 0.3)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -401,6 +424,10 @@ class TelegramRuntime:
                     if sample is not None:
                         sample["poll_to_commit_ms"] = (time.perf_counter() - poll_returned) * 1000
                         self.last_ingest = sample
+                        if sample["events_written"]:
+                            self._preparation.notify()
+                            if not self.dialogue or self.vpn:
+                                self._delivery.notify()
                         if sample["poll_to_commit_ms"] >= 500:
                             logging.getLogger(__name__).warning("telegram_ingest_slow %s", sample)
                     if answers:
@@ -453,14 +480,19 @@ class TelegramRuntime:
 
     async def media_worker(self, bot_id: str) -> None:
         assert self.media and self.transport
+        next_cleanup = 0.0
         try:
             while self.connection not in {"failed", "blocked"}:
-                await self.media.cleanup(bot_id)
+                signal = self._preparation.pending
+                if time.monotonic() >= next_cleanup:
+                    await self.media.cleanup(bot_id)
+                    next_cleanup = time.monotonic() + 1
                 work = await self.media.claim(bot_id)
                 if work and not work.get("skip"):
                     await self.media.execute(work, self.transport)
+                    self._preparation.notify()
                 if not work:
-                    await asyncio.sleep(1)
+                    await QueueWake.wait(signal, 1)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -472,15 +504,20 @@ class TelegramRuntime:
             while True:
                 if self.connection in {"failed", "blocked"}:
                     return
+                signal = self._delivery.pending
                 if not self.dialogue:
                     for _ in range(25):
                         if not await self.store.process_one(bot_id):
                             break
-                if not vpn_turn or not await self.deliver_vpn(bot_id):
-                    await self.deliver_one(bot_id)
+                attempted = vpn_turn and await self.deliver_vpn(bot_id)
+                if not attempted:
+                    attempted = await self.deliver_one(bot_id)
                 vpn_turn = not vpn_turn
-                # Service messages are infrequent; one sender, <=1 send/sec globally.
-                await asyncio.sleep(1)
+                if attempted:
+                    # Preserve pacing after a real delivery attempt, even under heavy intake.
+                    await asyncio.sleep(1)
+                else:
+                    await QueueWake.wait(signal, 1)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -513,17 +550,25 @@ class TelegramRuntime:
         ):
             # Ambiguous sends keep their durable claim. Idempotent edits can retry.
             self.vpn_retry_at = time.monotonic() + 3
-        return False
+        # A failed or uncertain network attempt still consumes a sender turn.
+        return True
 
     async def generate(self, bot_id: str) -> None:
         assert self.dialogue is not None
         try:
             while self.connection not in {"failed", "blocked"}:
+                signal = self._preparation.pending
                 async with self.dialogue.capacity:
                     work = await self.dialogue.claim(bot_id)
                     if work and not work["skip"]:
                         await self.dialogue.execute(work)
-                await asyncio.sleep(0.25 if work else 0.7)
+                if work:
+                    # Both claim (service replies) and execute can commit outbox entries.
+                    self._delivery.notify()
+                    self._preparation.notify()
+                    await asyncio.sleep(0.25)
+                else:
+                    await QueueWake.wait(signal, 0.7)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -570,13 +615,13 @@ class TelegramRuntime:
                     None if accepted else "not_accepted",
                 )
 
-    async def deliver_one(self, bot_id: str) -> None:
+    async def deliver_one(self, bot_id: str) -> bool:
         if not self.transport:
-            return
+            return False
         async with self.store.gate:
             item = await self.store.claim_delivery(bot_id)
             if not item:
-                return
+                return False
             network_start = time.monotonic()
 
             async def record(
@@ -608,7 +653,7 @@ class TelegramRuntime:
                         )
                         if not accepted:
                             await record("failed", "reaction_unavailable")
-                            return
+                            return True
                         message_id = None
                     elif item.get("entities"):
                         message_id = await self.transport.send(
@@ -640,3 +685,4 @@ class TelegramRuntime:
                 await record("unknown", "delivery_uncertain")
             else:
                 await record("sent", message_id=message_id)
+            return True
