@@ -1,0 +1,203 @@
+import json
+import os
+from uuid import uuid4
+
+import pytest
+from test_dialogue import FakeModel, private_ready, run_one
+from test_telegram import event, store_at
+
+from zarya.dialogue import DialogueEngine
+from zarya.dialogue_logic import direct_trigger
+from zarya.openai_adapter import ModelResult
+from zarya.research import ResearchEngine
+from zarya.research_intent import archive_command
+from zarya.wardata import Archive, Intent
+
+
+async def test_group_command_has_priority(tmp_path, monkeypatch):
+    from test_group_history import ready, make_ready
+
+    monkeypatch.delenv("ZARYA_WARDATA", raising=False)
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        await make_ready(store)
+        model = FakeModel()
+        engine = DialogueEngine(store, model, group_history_offset="+03:00")
+        engine.research = ResearchEngine(store, model)
+        await store.ingest("999", "zarya_test", [event(2, -100, "/archive@zarya_test 2025-05-23")])
+        assert await engine.claim("999") == {"skip": True}
+        work = await engine.research.claim("999")
+        assert work and work["mode"] == "archive"
+        await engine.research.execute(work)
+        assert not model.calls
+
+
+async def test_command_does_not_send_handles(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    configure(tmp_path, monkeypatch)
+    send = AsyncMock()
+    monkeypatch.setattr(Archive, "send", send)
+    async with store_at(tmp_path) as store:
+        _, research, _, work = await start(store, "/archive 2025-05-23 @private")
+        await research.execute(work)
+        send.assert_not_called()
+
+
+def test_address_and_dates():
+    def trigger(text):
+        return direct_trigger(event(1, -100, text)["message"], "999", "zarya_test", "Заря")
+
+    assert trigger("/archive@Zarya_test 2025-05-23") == "mention"
+    assert trigger("/archive@other Заря") == "other_addressee"
+    assert not archive_command({"text": "/archive", "forward_date": 123})
+    assert not archive_command(
+        {"text": "/archive", "entities": [{"offset": 0, "length": 8, "type": "code"}]}
+    )
+    assert not archive_command({"caption": "/archive"})
+    query = Intent(
+        route="archive",
+        dates=["02-29"],
+        all_years=True,
+        subject="",
+        mode="selection",
+        date_field="published",
+        missing="",
+    ).query([2023, 2024, 2025])
+    assert query["scope"]["dates"] == [{"from": "2024-02-29", "until": "2024-03-01"}]
+
+
+def configure(tmp_path, monkeypatch):
+    cfg = tmp_path / "test-config.json"
+    cfg.write_text(
+        json.dumps(
+            {"directory": str(tmp_path), "contextual": True, "recipients": {"999/42/2": "a" * 32}}
+        )
+    )
+    (tmp_path / "bridge").write_text("fixture")
+    monkeypatch.setenv("ZARYA_WARDATA", str(cfg))
+
+
+async def start(store, question):
+    await private_ready(store)
+    await store.ingest("999", "zarya_test", [event(2, text=question)])
+    model = FakeModel(ModelResult(text="Выставка открыта."))
+    dialogue = DialogueEngine(store, model)
+    research = ResearchEngine(store, model)
+    dialogue.research = research
+    assert await dialogue.claim("999") == {"skip": True}
+    work = await research.claim("999")
+    assert work and work["mode"] == "archive"
+    return dialogue, research, model, work
+
+
+@pytest.mark.parametrize("failure", ["", "missing", "timeout", "edit"])
+async def test_pages(tmp_path, monkeypatch, failure):
+    configure(tmp_path, monkeypatch)
+    rid = str(uuid4())
+    ack = set()
+    status = {"state": "ready", "counts": {"yes": 101, "uncertain": 0}, "id": rid}
+
+    async def send(self, method, path, key, body=None):
+        if path == "/v1/selections":
+            assert body["match"]["text"] == "выставка"
+            assert body["scope"]["dates"] == [{"from": "2025-05-23", "until": "2025-05-24"}]
+            assert "999" not in json.dumps(body)
+            if failure == "timeout":
+                raise TimeoutError
+            return status
+        if method == "DELETE":
+            return {}
+        if "/items?" in path:
+            pos = int(path.split("=")[-1] or "0")
+            if failure == "edit" and not pos:
+                msg = event(2, text="исправлено")["message"]
+                await store.ingest("999", "zarya_test", [{"update_id": 3, "edited_message": msg}])
+            end = min(101, pos + 10)
+            return {
+                **status,
+                "items": [
+                    dict(
+                        ordinal=i,
+                        revision=i,
+                        post_id=i,
+                        source="Афиша",
+                        published_at="2025-05-23",
+                        excerpt="Пост" + str(i // 2),
+                        url="https://t.me/c/12/123",
+                    )
+                    for i in range(pos + 1, end + 1)
+                ],
+                "next_cursor": str(end) if end < 101 and failure != "missing" else None,
+            }
+        if path.endswith("/ack"):
+            ack.update(body["ordinals"])
+            return {}
+        return {**status, "acknowledged": len(ack)}
+
+    monkeypatch.setattr(Archive, "send", send)
+    async with store_at(tmp_path) as store:
+        dialogue, research, model, work = await start(store, "/archive 2025-05-23 выставка")
+        await research.execute(work)
+        if failure == "edit":
+            assert not ack
+            assert (await store.db.one("SELECT state FROM research_runs"))[0] == "cancelled"
+            return
+        await run_one(dialogue)
+        research_data = json.loads(model.calls[-1]["input"])["research"]
+        assert not model.calls[-1].get("tools")
+        analysis = research_data["analysis"]
+        if failure == "timeout":
+            assert "недоступен" in analysis["notice"]
+        elif failure == "missing":
+            assert analysis["partial"] and analysis["read"] == 10
+        else:
+            assert len(ack) == analysis["read"] == 101
+            assert len(research_data["sources"]) == 51
+            assert "t.me/c/" not in json.dumps(research_data)
+            assert "101 из 101" in (await store.db.one("SELECT payload FROM outbox"))[0]
+
+
+@pytest.mark.parametrize("route", ["clarify", "normal"])
+async def test_context(tmp_path, monkeypatch, route):
+    configure(tmp_path, monkeypatch)
+    async with store_at(tmp_path) as store:
+        dialogue, research, model, work = await start(store, "Что было 23 мая?")
+        model.result = ModelResult(
+            text=json.dumps(
+                dict(
+                    route=route,
+                    subject="",
+                    dates=[],
+                    date_field="published",
+                    all_years=False,
+                    mode="selection",
+                    missing="год",
+                )
+            )
+        )
+        await research.execute(work)
+        assert not model.calls[0].get("tools")
+        model.result = ModelResult(text="Комментарий")
+        await run_one(dialogue)
+        data = json.loads(model.calls[-1]["input"])
+        if route == "normal":
+            assert "research" not in data
+        else:
+            assert "год" in data["research"]["analysis"]["notice"]
+            await store.ingest("999", "zarya_test", [event(3, text="2024 и 2025")])
+            assert await dialogue.claim("999") == {"skip": True}
+            next_job = await research.claim("999")
+            assert json.loads(next_job["material"])["previous"] == "Что было 23 мая?"
+
+
+@pytest.mark.skipif(not os.getenv("WARDATA_TEST_CONFIG"), reason="requires isolated WarData")
+async def test_two_services(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZARYA_WARDATA", os.environ["WARDATA_TEST_CONFIG"])
+    async with store_at(tmp_path) as store:
+        dialogue, research, model, work = await start(store, "/archive 2025-05-24 экспозиция")
+        await research.execute(work)
+        await run_one(dialogue)
+        result = json.loads(model.calls[-1]["input"])["research"]
+        assert result["analysis"]["read"] == 1 and "Север" in result["sources"][0]["text"]
+        assert "1 из 1" in (await store.db.one("SELECT payload FROM outbox"))[0]

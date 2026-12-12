@@ -72,6 +72,13 @@ def explicit_reply(message: dict[str, Any]) -> dict[str, Any]:
 def direct_trigger(message: dict[str, Any], bot_id: str, username: str, name: str) -> str:
     if message.get("from", {}).get("is_bot") or message.get("sender_chat"):
         return "bot_or_channel"
+    from zarya.research_intent import archive_command
+
+    command = archive_command(message)
+    if command and command[1] and command[1].casefold() != username.casefold():
+        return "other_addressee"
+    if command and message.get("chat", {}).get("type") != "private":
+        return "mention"
     if message.get("chat", {}).get("type") == "private":
         return "private" if message_text(message) or forwarded(message) else "no_text"
     if message.get("forward_origin") or message.get("forward_date"):

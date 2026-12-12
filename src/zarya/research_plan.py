@@ -239,6 +239,10 @@ def answer_mode(text: str, existing: str, context: dict[str, Any]) -> str:
 
 
 def answer_policy(context: dict[str, Any]) -> str:
+    if context.get("mode") == "archive":
+        from zarya.archive_research import POLICY
+
+        return POLICY
     from zarya.x_post import X_POLICY, source_post_id
 
     sources = context.get("sources", [])

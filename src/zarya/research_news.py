@@ -144,7 +144,7 @@ async def fresh_news_sources(
         "SELECT w.sources,w.actions,w.manifest FROM outbox o "
         "JOIN dialogue_runs r ON r.job_id=o.job_id "
         "JOIN research_runs w ON w.id=json_extract(r.snapshot,'$.research_id') "
-        "AND w.bot_id=o.bot_id "
+        "AND w.bot_id=o.bot_id AND w.mode!='archive' "
         "AND w.chat_id=o.chat_id AND w.access_version=o.access_version AND w.job_id=o.job_id "
         "JOIN recent_messages m ON m.bot_id=o.bot_id AND m.chat_id=o.chat_id "
         "AND m.message_id=o.message_id AND m.role='assistant' "

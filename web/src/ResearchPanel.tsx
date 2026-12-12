@@ -16,6 +16,7 @@ const states: Record<string, string> = {
   failed: "Ошибка действия",
 };
 const evidenceErrors: Record<string, string> = {
+  archive_unavailable: "Не удалось прочитать архив WarData.",
   invalid_research_intent: "Модель не вернула решение о веб-поиске.",
   invalid_evidence: "Не удалось проверить структуру или ссылки результата.",
   max_output_tokens: "Модель исчерпала лимит выходных токенов до завершения проверки.",
@@ -216,7 +217,7 @@ export function ResearchPanel({
             >
               <span>
                 <strong>
-                  {item.mode === "search"
+                  {item.mode === "archive" ? "Архив WarData" : item.mode === "search"
                     ? "Поиск и проверка"
                     : item.mode === "reuse"
                       ? "Сохранённые источники"

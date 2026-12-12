@@ -49,6 +49,7 @@ from zarya.openai_adapter import (
 )
 from zarya.photo_logic import PHOTO_WAIT
 from zarya.research_intent import (
+    archive_command,
     blocks_external,
     needs_forwarded_text,
     speaker_text,
@@ -328,6 +329,7 @@ class DialogueEngine:
             intent = None
             if (
                 self.group_history_offset is not None
+                and not archive_command(message)
                 and should_answer
                 and payload["scope"] == "group"
                 and not payload.get("service_reply")
@@ -547,6 +549,7 @@ class DialogueEngine:
             )
             link_route_allowed = (
                 should_answer
+                and not archive_command(message)
                 and trigger != "initiative"
                 and not (payload.get("service_reply") or current_messages or digest)
             )
@@ -557,6 +560,7 @@ class DialogueEngine:
                 should_answer
                 and trigger != "initiative"
                 and self.avatars
+                and not archive_command(message)
                 and not reply_only
                 and not find_message_link
                 and not (payload.get("service_reply") or current_messages or digest)
@@ -1751,6 +1755,19 @@ class DialogueEngine:
                         work, ModelResult(state="cancelled", error="source_changed"), 0
                     )
                     return
+            archive = work["snapshot"].get("research") or {}
+            if archive.get("mode") == "archive":
+                from zarya.archive_research import visible
+
+                if not await visible(
+                    work["bot_id"], work["chat_id"], work["snapshot"]["source_access_version"],
+                    archive.get("analysis") or {},
+                ):
+                    capture()
+                    await self.finish(
+                        work, ModelResult(state="cancelled", error="archive_changed"), 0
+                    )
+                    return
             request = work["request"]
             can_lookup = False
             if work.get("allow_reply_lookup") and self.research:
@@ -2157,6 +2174,8 @@ class DialogueEngine:
             raise ValueError("После удаления непрошенных ссылок в сохранённом ответе нет текста")
         if saved.get("invalidated"):
             raise ValueError("Повторение недоступно: контекст операции удалён или исправлен")
+        if (saved.get("research") or {}).get("mode") == "archive":
+            raise ValueError("Для повторного доступа к архиву задайте вопрос заново.")
         if self.research and saved.get("research_id"):
             async with self.db.transaction() as conn:
                 if not await self.research.valid(conn, saved["research_id"]):
