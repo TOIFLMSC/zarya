@@ -50,6 +50,16 @@ async def client_for(bot: str, chat: str, grant: int) -> Archive | None:
         return None
 
 
+def addressed_data(message: Data) -> bool:
+    blocked = {"text_mention", "phone_number", "email", "url", "text_link"}
+    for entity in message.get("entities") or message.get("caption_entities") or []:
+        if entity["type"] in blocked:
+            return True
+        if entity["type"] == "mention" and entity["offset"] != 0:
+            return True
+    return False
+
+
 async def prepare(
     conn: aiosqlite.Connection,
     job: int,
@@ -101,6 +111,16 @@ async def prepare(
         context["selected"] = [s["text"][:1500] for s in selected["messages"][:3]]
         manifest.extend(selected["manifest"])
     manifest = list({ref["event_id"]: ref for ref in manifest}.values())
+    private = addressed_data(message)
+    for ref in manifest:
+        event = await row(conn, "SELECT payload FROM events WHERE id=?", (ref["event_id"],))
+        if event:
+            update = json.loads(event[0])
+            private |= addressed_data(update.get("message") or update.get("edited_message") or {})
+    if private and not command:
+        return False
+    if private:
+        context = {"blocked": True}
     question = spoken[command.end() :].strip() if command else spoken
     await conn.execute(
         "INSERT INTO research_runs(job_id,bot_id,chat_id,scope,access_version,state,mode,"
@@ -181,6 +201,17 @@ async def classify(engine: "ResearchEngine", work: Data, context: Data) -> Inten
         result = await engine.adapter.generate(req)
     except Exception:
         result = ModelResult(state="unknown", error="archive_route_unknown")
+    intent = None
+    if result.state == "completed":
+        try:
+            intent = Intent.model_validate_json(result.text)
+            if context["explicit"] and intent.route == "normal":
+                intent.route = "archive"
+            if re.search(r"https?://|@\w|[\r\n]", intent.subject, re.I):
+                raise ValueError
+        except ValueError:
+            intent = None
+            result.state, result.error = "invalid", "invalid_archive_route"
     async with engine.store.gate, engine.db.transaction() as conn:
         current = await engine.search_current(conn, work)
         await conn.execute(
@@ -202,14 +233,10 @@ async def classify(engine: "ResearchEngine", work: Data, context: Data) -> Inten
         )
         if current:
             await conn.execute(
-                "UPDATE research_runs SET state='fetching' WHERE id=?", (work["id"],)
+                "UPDATE research_runs SET state='fetching',material=? WHERE id=?",
+                (json.dumps({"classified": intent.model_dump() if intent else None}), work["id"]),
             )
-    if not current or result.state != "completed":
-        raise ValueError
-    intent = Intent.model_validate_json(result.text)
-    if context["explicit"] and intent.route == "normal":
-        intent.route = "archive"
-    if re.search(r"https?://|@\w|[\r\n]", intent.subject):
+    if not current or not intent:
         raise ValueError
     return intent
 
@@ -226,6 +253,8 @@ async def checkpoint(engine: "ResearchEngine", work: Data, state: Data) -> None:
 
 async def retrieve(engine: "ResearchEngine", work: Data, api: Archive, state: Data) -> Data:
     intent = Intent.model_validate(state["intent"])
+    if re.search(r"https?://|@\w|[\r\n]|(?:\d[ ()\-]*){10,}", intent.subject, re.I):
+        raise ValueError
     key = await asyncio.to_thread(
         api.request_key, f"{work['job_id']}:{work['id']}:{work['created_at']}:{api.audience}"
     )
@@ -309,10 +338,14 @@ async def execute(engine: "ResearchEngine", work: Data) -> None:
     report: Data = {}
     sources = []
     try:
-        if not api:
+        if not api or context.get("blocked"):
             raise ValueError
         if not state:
-            intent = await classify(engine, work, context)
+            intent = (
+                Intent.model_validate(context["classified"])
+                if "classified" in context
+                else await classify(engine, work, context)
+            )
             if intent.route == "normal":
                 async with engine.store.gate, engine.db.transaction() as conn:
                     if not await engine.search_current(conn, work, "fetching"):

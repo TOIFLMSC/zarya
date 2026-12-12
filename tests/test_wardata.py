@@ -15,7 +15,7 @@ from zarya.wardata import Archive, Intent
 
 
 async def test_group_command_has_priority(tmp_path, monkeypatch):
-    from test_group_history import ready, make_ready
+    from test_group_history import make_ready, ready
 
     monkeypatch.delenv("ZARYA_WARDATA", raising=False)
     async with store_at(tmp_path) as store:
@@ -42,6 +42,73 @@ async def test_command_does_not_send_handles(tmp_path, monkeypatch):
         _, research, _, work = await start(store, "/archive 2025-05-23 @private")
         await research.execute(work)
         send.assert_not_called()
+
+
+async def test_telegram_entities_are_private(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    configure(tmp_path, monkeypatch)
+    send = AsyncMock()
+    monkeypatch.setattr(Archive, "send", send)
+    async with store_at(tmp_path) as store:
+        await private_ready(store)
+        await store.ingest(
+            "999",
+            "zarya_test",
+            [
+                event(
+                    2,
+                    text="/archive 2025-05-23 Алексей Участник",
+                    entities=[
+                        {"type": "text_mention", "offset": 20, "length": 16, "user": {"id": 42}}
+                    ],
+                )
+            ],
+        )
+        model = FakeModel()
+        engine = DialogueEngine(store, model)
+        engine.research = ResearchEngine(store, model)
+        assert await engine.claim("999") == {"skip": True}
+        await engine.research.execute(await engine.research.claim("999"))
+        send.assert_not_called()
+
+
+async def test_resume_after_classification(tmp_path, monkeypatch):
+    import asyncio
+
+    configure(tmp_path, monkeypatch)
+    attempts = 0
+
+    async def years(self, method, path, key, body=None):
+        nonlocal attempts
+        assert path == "/v1/years"
+        attempts += 1
+        if attempts == 1:
+            raise asyncio.CancelledError
+        return [2025]
+
+    monkeypatch.setattr(Archive, "send", years)
+    async with store_at(tmp_path) as store:
+        _, research, model, work = await start(store, "/archive каждый год 29 февраля")
+        model.result = ModelResult(
+            text=json.dumps(
+                dict(
+                    route="archive",
+                    subject="",
+                    dates=["02-29"],
+                    date_field="published",
+                    all_years=True,
+                    mode="selection",
+                    missing="",
+                )
+            )
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await research.execute(work)
+        await research.recover("999")
+        await research.execute(await research.claim("999"))
+        assert len(model.calls) == 1 and attempts == 2
+        assert (await store.db.one("SELECT state FROM research_runs"))[0] == "completed"
 
 
 def test_address_and_dates():
