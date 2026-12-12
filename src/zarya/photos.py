@@ -14,10 +14,13 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from zarya import private_forward
+from zarya.dialogue_logic import CURRENT_MEDIA_REQUEST
+from zarya.media_processing import MAX_MEDIA_BYTES
 from zarya.models import Settings
 from zarya.openai_adapter import ModelAdapter, ModelResult, estimate_cost, pricing_profile
 from zarya.photo_logic import PHOTO_REASONING, admit
 from zarya.source_material import accepted, visual_sizes
+from zarya.telegram_content import document_kind
 from zarya.telegram_store import TelegramStore, row, stamp
 
 MAX_BYTES = 5 * 1024 * 1024
@@ -35,10 +38,11 @@ class Observation(BaseModel):
 
 class Downloader(Protocol):
     async def download_photo(self, file_id: str) -> bytes: ...
+    async def download_media(self, file_id: str) -> bytes: ...
 
 
-def normalize(data: bytes) -> tuple[bytes, str, int, int]:
-    if not data or len(data) > MAX_BYTES:
+def normalize(data: bytes, max_bytes: int = MAX_BYTES) -> tuple[bytes, str, int, int]:
+    if not data or len(data) > max_bytes:
         raise ValueError("file_size")
     with warnings.catch_warnings():
         warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -91,13 +95,19 @@ class PhotoEngine:
             source = await accepted(conn, bot, chat, grant, message_id)
             if not source or not visual_sizes(source[1]):
                 continue
-            if settings.media_enabled and not (source[1].get("photo") or source[1].get("sticker")):
+            message = source[1]
+            if settings.media_enabled and not (
+                message.get("photo") or message.get("sticker") or document_kind(message) == "photo"
+            ):
                 continue
             existing = await row(
                 conn,
                 "SELECT 1 FROM photo_items i JOIN photo_batches b ON b.id=i.batch_id "
                 "WHERE i.bot_id=? AND i.chat_id=? AND i.message_id=? AND i.event_id=? "
-                "AND b.access_version=? LIMIT 1",
+                "AND b.access_version=? AND (b.state!='cancelled' "
+                "OR COALESCE(b.error_code,'') NOT IN ('edited','stale_request') "
+                "OR EXISTS (SELECT 1 FROM model_calls c WHERE c.photo_batch_id=b.id "
+                "AND c.state IN ('started','unknown'))) LIMIT 1",
                 (bot, chat, message_id, source[0], grant),
             )
             if not existing:
@@ -138,7 +148,9 @@ class PhotoEngine:
                 (bot,),
             )
 
-    async def valid(self, conn: Any, batch: int, require_enabled: bool = True) -> bool:
+    async def valid(
+        self, conn: Any, batch: int, require_enabled: bool = True, *, require_request: bool = False,
+    ) -> bool:
         value = await row(
             conn,
             "SELECT 1 FROM photo_batches b JOIN telegram_access a ON a.bot_id=b.bot_id "
@@ -150,8 +162,16 @@ class PhotoEngine:
             "LEFT JOIN events source ON source.id=i.event_id WHERE i.batch_id=b.id "
             "AND (p.event_id IS NULL OR p.event_id!=i.event_id "
             "OR p.access_version!=b.access_version OR source.id IS NULL OR source.payload='{}' "
-            "OR CAST(strftime('%s',source.received_at) AS REAL)<?))",
-            (batch, time.time() - 90 * 86400),
+            "OR CAST(strftime('%s',source.received_at) AS REAL)<?)) "
+            "AND (NOT ? OR b.request_job_id IS NULL OR EXISTS (SELECT 1 FROM jobs j "
+            "JOIN events e ON e.id=j.event_id JOIN research_messages r "
+            "ON r.bot_id=e.bot_id AND r.chat_id=e.chat_id "
+            "AND r.message_id=json_extract(j.payload,'$.message_id') AND r.event_id=e.id "
+            "AND r.access_version=j.access_version "
+            "WHERE j.id=b.request_job_id AND j.state='pending' AND e.disposition='accepted' "
+            "AND e.bot_id=b.bot_id AND e.chat_id=b.chat_id AND j.access_version=b.access_version "
+            f"AND e.payload!='{{}}' AND {CURRENT_MEDIA_REQUEST}))",
+            (batch, time.time() - 90 * 86400, require_request, time.time() - 600),
         )
         if require_enabled:
             settings = Settings.model_validate_json(
@@ -159,6 +179,37 @@ class PhotoEngine:
             )
             return bool(value and settings.photo_enabled and settings.dialogue_enabled)
         return bool(value)
+
+    async def cancel_stale_request(self, conn: Any, batch: int) -> None:
+        await conn.execute(
+            "INSERT OR IGNORE INTO memory_file_cleanup SELECT bot_id,raw_path FROM photo_items "
+            "WHERE batch_id=? AND raw_path IS NOT NULL UNION ALL SELECT bot_id,image_path "
+            "FROM photo_items WHERE batch_id=? AND image_path IS NOT NULL",
+            (batch, batch),
+        )
+        await conn.execute(
+            "UPDATE photo_items SET state='cancelled',raw_path=NULL,image_path=NULL,"
+            "content_hash=NULL WHERE batch_id=?",
+            (batch,),
+        )
+        await conn.execute(
+            "UPDATE photo_batches SET state='cancelled',error_code='stale_request',"
+            "result=NULL,finished_at=? WHERE id=?",
+            (stamp(), batch),
+        )
+
+    async def prepare_current(self, conn: Any, batch: int) -> bool:
+        if await self.valid(conn, batch, require_request=True):
+            return True
+        if await self.valid(conn, batch):
+            await self.cancel_stale_request(conn, batch)
+        else:
+            await conn.execute(
+                "UPDATE photo_batches SET state='cancelled',"
+                "error_code=COALESCE(error_code,'disabled_or_superseded') WHERE id=?",
+                (batch,),
+            )
+        return False
 
     async def claim(self, bot: str) -> dict[str, Any] | None:
         async with self.store.gate, self.db.transaction() as conn:
@@ -186,20 +237,21 @@ class PhotoEngine:
             if not value:
                 return None
             batch = value[0]
-            if not await self.valid(conn, batch) or self.adapter is None:
+            if self.adapter is None:
                 await conn.execute(
-                    "UPDATE photo_batches SET state=?,error_code=? WHERE id=?",
-                    (
-                        "cancelled" if self.adapter else "error",
-                        "not_configured" if self.adapter is None else "disabled_or_superseded",
-                        batch,
-                    ),
+                    "UPDATE photo_batches SET state='error',error_code='not_configured' WHERE id=?",
+                    (batch,),
                 )
+                return {"skip": True}
+            if not await self.prepare_current(conn, batch):
                 return {"skip": True}
             await conn.execute("UPDATE photo_batches SET state='downloading' WHERE id=?", (batch,))
             async with conn.execute(
-                "SELECT id,event_id,file_id,caption FROM photo_items WHERE batch_id=? "
-                "ORDER BY message_id,id LIMIT 10",
+                "SELECT i.id,i.event_id,i.file_id,i.caption,COALESCE("
+                "json_extract(e.payload,'$.edited_message.document.file_id'),"
+                "json_extract(e.payload,'$.message.document.file_id'),'')=i.file_id "
+                "FROM photo_items i JOIN events e ON e.id=i.event_id WHERE i.batch_id=? "
+                "ORDER BY i.message_id,i.id LIMIT 10",
                 (batch,),
             ) as c:
                 items = list(await c.fetchall())
@@ -220,8 +272,8 @@ class PhotoEngine:
                 items=items,
             )
 
-    def write_asset(self, item: int, raw: bytes) -> dict[str, Any]:
-        converted, mime, width, height = normalize(raw)
+    def write_asset(self, item: int, raw: bytes, max_bytes: int = MAX_BYTES) -> dict[str, Any]:
+        converted, mime, width, height = normalize(raw, max_bytes)
         digest = hashlib.sha256(raw).hexdigest()
         self.directory.mkdir(parents=True, exist_ok=True)
         raw_name, image_name = f"{item}-{digest}.raw", f"{item}-{digest}.jpg"
@@ -251,19 +303,18 @@ class PhotoEngine:
             manifest: list[dict[str, Any]] = []
             contents: list[dict[str, Any]] = []
             total = 0
-            for item, event, file_id, caption in work["items"]:
+            for item, event, file_id, caption, is_document in work["items"]:
                 async with self.store.gate, self.db.transaction() as conn:
-                    if not await self.valid(conn, batch):
-                        await conn.execute(
-                            "UPDATE photo_batches SET state='cancelled' WHERE id=?", (batch,)
-                        )
+                    if not await self.prepare_current(conn, batch):
                         return
+                download = transport.download_media if is_document else transport.download_photo
+                max_bytes = MAX_MEDIA_BYTES if is_document else MAX_BYTES
                 async with asyncio.timeout(40):
-                    raw = await transport.download_photo(file_id)
+                    raw = await download(file_id)
                 total += len(raw)
                 if total > MAX_BATCH_BYTES:
                     raise ValueError("album_size")
-                asset = await asyncio.to_thread(self.write_asset, item, raw)
+                asset = await asyncio.to_thread(self.write_asset, item, raw, max_bytes)
                 contents.extend(
                     [
                         {"type": "input_text", "text": f"Фото {len(manifest) + 1}. " + caption},
@@ -282,15 +333,12 @@ class PhotoEngine:
                     }
                 )
                 async with self.db.transaction() as conn:
-                    if not await self.valid(conn, batch):
+                    if not await self.prepare_current(conn, batch):
                         for name in (asset["raw_path"], asset["image_path"]):
                             await conn.execute(
                                 "INSERT OR IGNORE INTO memory_file_cleanup VALUES (?,?)",
                                 (work["bot"], name),
                             )
-                        await conn.execute(
-                            "UPDATE photo_batches SET state='cancelled' WHERE id=?", (batch,)
-                        )
                         return
                     await conn.execute(
                         "UPDATE photo_items SET state='prepared',raw_path=?,image_path=?,"
@@ -340,10 +388,7 @@ class PhotoEngine:
                 "input": [{"role": "user", "content": contents}],
             }
             async with self.store.gate, self.db.transaction() as conn:
-                if not await self.valid(conn, batch):
-                    await conn.execute(
-                        "UPDATE photo_batches SET state='cancelled' WHERE id=?", (batch,)
-                    )
+                if not await self.prepare_current(conn, batch):
                     return
                 cached = await row(
                     conn,
@@ -435,9 +480,14 @@ class PhotoEngine:
                     work["id"],
                 ),
             )
-            allowed = await self.valid(conn, work["id"])
+            allowed = await self.valid(conn, work["id"], require_request=True)
+            if not allowed and await self.valid(conn, work["id"]):
+                await self.cancel_stale_request(conn, work["id"])
+                return
             await conn.execute(
-                "UPDATE photo_batches SET state=?,result=?,error_code=?,finished_at=? WHERE id=?",
+                "UPDATE photo_batches SET state=?,result=?,"
+                "error_code=COALESCE(CASE WHEN state='cancelled' THEN error_code END,?),"
+                "finished_at=? WHERE id=?",
                 (
                     result.state if allowed else "cancelled",
                     observation if allowed else None,
@@ -495,6 +545,10 @@ class PhotoEngine:
                     budget -= len(note) if budget else 0
                 else:
                     note = "Фото пока не распознано; состояние: " + value[1]
+                if value[1] in {"completed", "cache"}:
+                    for attachment in message.get("attachments", []):
+                        if attachment.get("kind") == "photo":
+                            attachment["coverage"] = "image"
                 seen.add(value[0])
                 coverage = (
                     "Превью вложения (движение и звук не анализировались)"

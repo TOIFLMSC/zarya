@@ -6,7 +6,7 @@ from typing import Any
 
 from zarya.models import Settings
 from zarya.prompts import DEFAULT_PROMPTS, PromptBundle
-from zarya.telegram_content import content_text, forwarded
+from zarya.telegram_content import ATTACHMENT_KINDS, content_text, document_kind, forwarded
 
 # SQL predicate for a job aliased as j. An explicit group reply has its own
 # target even when Telegram supplies no forum topic to separate reply branches.
@@ -25,14 +25,25 @@ SUPERSEDABLE_JOB = (
 # Pending edits of separate group replies keep their original queue order.
 NEWER_JOB = "n.id>j.id AND COALESCE(json_extract(n.payload,'$.original_job_id'),n.id)>j.id"
 
+# A selected attachment depends on a fresh, unsuperseded job (aliases j and e).
+CURRENT_MEDIA_REQUEST = (
+    "CAST(strftime('%s',j.created_at) AS REAL)>=? "
+    "AND NOT EXISTS (SELECT 1 FROM jobs n JOIN events ne ON ne.id=n.event_id "
+    "WHERE ne.bot_id=e.bot_id AND ne.chat_id=e.chat_id "
+    f"AND {NEWER_JOB} AND {SUPERSEDABLE_JOB} "
+    "AND json_extract(n.payload,'$.sender_id')=json_extract(j.payload,'$.sender_id') "
+    "AND COALESCE(json_extract(n.payload,'$.thread_id'),0)="
+    "COALESCE(json_extract(j.payload,'$.thread_id'),0) "
+    "AND json_extract(n.payload,'$.trigger') IN "
+    "('private','name','mention','reply','continuation')) "
+)
+
 
 def message_text(message: dict[str, Any]) -> str:
     text = content_text(message, 4000)
-    media = [
-        kind
-        for kind in ("photo", "voice", "video", "video_note", "sticker", "animation")
-        if message.get(kind)
-    ]
+    media = [kind for kind in ATTACHMENT_KINDS if message.get(kind)]
+    if not media and message.get("document"):
+        media.append(document_kind(message) or "document")
     if media:
         text += "\n[Вложение: " + ", ".join(media) + "; содержимое пока не распознано]"
     return text[:4000]

@@ -8,6 +8,39 @@ DEPTH_LIMIT = 24
 MEDIA_BLOCKS = {"animation", "audio", "document", "map", "photo", "video", "voice_note"}
 
 
+ATTACHMENT_KINDS = ("photo", "voice", "video", "video_note", "sticker", "animation", "audio")
+DOCUMENT_MIMES = {
+    "image/jpeg": "photo", "image/png": "photo", "image/webp": "photo",
+    "image/gif": "animation",
+    "video/mp4": "video", "video/quicktime": "video", "video/webm": "video",
+    "video/x-matroska": "video",
+    "audio/aac": "audio", "audio/flac": "audio", "audio/mp4": "audio",
+    "audio/mpeg": "audio", "audio/ogg": "audio", "audio/opus": "audio",
+    "audio/wav": "audio", "audio/webm": "audio", "audio/x-flac": "audio",
+    "audio/x-m4a": "audio", "audio/x-wav": "audio",
+}
+DOCUMENT_EXTENSIONS = {
+    "jpg": "photo", "jpeg": "photo", "png": "photo", "webp": "photo", "gif": "animation",
+    "mp4": "video", "mov": "video", "mkv": "video", "webm": "video",
+    "aac": "audio", "flac": "audio", "m4a": "audio", "mp3": "audio",
+    "oga": "audio", "ogg": "audio", "opus": "audio", "wav": "audio",
+}
+
+
+def document_kind(message: dict[str, Any]) -> str | None:
+    """Use Telegram metadata for routing only. The bounded decoder checks the actual bytes."""
+    document = message.get("document")
+    if not document or not document.get("file_id") or any(
+        message.get(kind) for kind in ATTACHMENT_KINDS
+    ):
+        return None
+    mime = str(document.get("mime_type") or "").split(";", 1)[0].strip().lower()
+    if mime in {"", "application/octet-stream", "binary/octet-stream", "application/ogg"}:
+        _, dot, extension = str(document.get("file_name") or "").rpartition(".")
+        return DOCUMENT_EXTENSIONS.get(extension.lower()) if dot else None
+    return DOCUMENT_MIMES.get(mime)
+
+
 def forwarded(message: dict[str, Any]) -> bool:
     return bool(message.get("forward_origin") or message.get("forward_date"))
 

@@ -67,12 +67,13 @@ WITH candidate_runs AS (
            WHEN json_type(message,'$.video')='object' THEN 'video'
            WHEN json_type(message,'$.video_note')='object' THEN 'video_note'
            WHEN json_type(message,'$.animation')='object' THEN 'animation'
+           WHEN json_type(message,'$.document')='object' THEN 'photo'
            ELSE 'other' END kind
     FROM photo_attachments
     UNION ALL
     SELECT m.bot_id,m.chat_id,m.message_id,m.event_id,COALESCE(m.finished_at,asr.finished_at),1,
            CASE WHEN m.kind IN ('voice','video','video_note','animation') THEN m.kind
-                ELSE 'other' END kind
+                WHEN m.kind='audio' THEN 'voice' ELSE 'other' END kind
     FROM attachment_media_runs a CROSS JOIN media_runs m ON m.id=a.media_run_id
     LEFT JOIN model_calls asr ON m.finished_at IS NULL AND asr.media_run_id=m.id
       AND asr.operation='asr' AND asr.state='completed'

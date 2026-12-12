@@ -744,7 +744,9 @@ class TelegramStore:
                                 bot_id, subject,
                             ),
                         )
-                    elif trigger == "ambient" and not edited and not message.get("photo"):
+                    elif trigger == "ambient" and not edited and not (
+                        message.get("photo") or message.get("document") or message.get("audio")
+                    ):
                         active = await row(
                             conn,
                             "SELECT 1 FROM active_dialogues WHERE bot_id=? AND chat_id=? "

@@ -1186,7 +1186,7 @@ function Panel({ session, onExit }: { session: Session; onExit: () => void }) {
                       <details className="settings-advanced">
                         <summary>Лимиты обработки</summary>
                         <label>
-                          Голосовые: предел, секунд
+                          Голосовые и аудио: предел, секунд
                           <input
                             type="number"
                             min={10}

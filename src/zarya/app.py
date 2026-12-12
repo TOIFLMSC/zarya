@@ -861,7 +861,7 @@ def create_app(
     async def media_library(
         scope: Literal["all", "private", "group"] = "all",
         chat_id: str | None = Query(default=None, max_length=20),
-        kind: Literal["all", "photo", "voice", "video", "video_note", "animation"] = "all",
+        kind: Literal["all", "photo", "voice", "audio", "video", "video_note", "animation"] = "all",
         page: int = Query(default=0, ge=0, le=100000),
     ) -> dict[str, object]:
         settings = (await db.settings()).settings
