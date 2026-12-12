@@ -17,6 +17,10 @@ from pydantic import BaseModel, ConfigDict, Field
 Data = dict[str, Any]
 
 
+class Expired(ValueError):
+    """The next attempt needs a new request key and an empty accumulator."""
+
+
 class Intent(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     route: Literal["normal", "archive", "clarify"]
@@ -24,6 +28,7 @@ class Intent(BaseModel):
     subject: str = Field(max_length=1024)
     date_field: Literal["published", "event", "mentioned"]
     dates: list[str] = Field(max_length=200)
+    modality: Literal["reported", "planned", "denied", "uncertain"] | None
     all_years: bool
     missing: str = Field(max_length=160)
 
@@ -53,7 +58,12 @@ class Intent(BaseModel):
             raise ValueError
         return {
             "scope": {"date_field": self.date_field, "dates": windows},
-            "match": {"text": self.subject, "kind": "lexical" if self.subject else "all"},
+            "match": {
+                "text": self.subject,
+                "kind": "lexical" if self.subject else "all",
+                "same_event": self.date_field == "event",
+                "modality": self.modality if self.date_field == "event" else None,
+            },
             "mode": self.mode,
             "limit": 10,
             "page_size": 20,
@@ -111,6 +121,8 @@ class Archive:
                 allow_redirects=False,
             ) as response,
         ):
+            if response.status == 410:
+                raise Expired
             if response.status not in {200, 202}:
                 raise ValueError("archive_unavailable")
             return await response.json()
@@ -158,6 +170,7 @@ def evidence(item: Data, index: int) -> Data:
         "url": link,
         "coverage": "partial_text",
         "published": item["published_at"],
+        "event": next((m["event"] for m in item.get("matched", []) if "event" in m), None),
         "deleted": bool(item.get("source_deleted")),
         "text": str(item.get("body", item.get("excerpt", "")))[:1200],
         "revision": item["revision"],
@@ -180,7 +193,9 @@ def reduce_page(state: Data, rows: list[Data]) -> None:
         state["seen"][identity] = row["revision"]
         source = evidence(row, len(seen))
         body = source["text"]
-        digest = hashlib.sha256(body.encode()).hexdigest()
+        digest = hashlib.sha256(
+            json.dumps([body, source["event"]], sort_keys=True).encode()
+        ).hexdigest()
         if body and not row.get("truncated") and digest in known:
             first = state["sources"][known[digest]]
             if not first["url"] and source["url"]:

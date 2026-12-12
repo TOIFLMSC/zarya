@@ -16,7 +16,7 @@ from zarya.openai_adapter import ModelResult, estimate_cost, pricing_profile
 from zarya.research_intent import archive_command, speaker_text
 from zarya.research_logic import valid_run
 from zarya.telegram_store import row, stamp
-from zarya.wardata import Archive, Data, Intent, binding, reduce_page
+from zarya.wardata import Archive, Data, Expired, Intent, binding, reduce_page
 
 if TYPE_CHECKING:
     from zarya.research import ResearchEngine
@@ -39,7 +39,9 @@ ROUTE = (
     "dates — даты YYYY-MM-DD. Без дат пустой список. Если указан день и месяц, "
     "а года нет в вопросе или контексте, route=clarify и missing — вопрос за какой год "
     "или годы посмотреть. Только при явном 'каждый год' all_years=true и даты MM-DD. "
-    "date_field=published для публикаций, event для событий, mentioned для упоминаний."
+    "date_field=published для публикаций, event для событий, mentioned для упоминаний. "
+    "Для event укажи modality: reported для произошедшего, planned для планов, "
+    "denied для отрицаний, uncertain для сомнений. Без ограничения и для других полей null."
 )
 
 
@@ -50,13 +52,20 @@ async def client_for(bot: str, chat: str, grant: int) -> Archive | None:
         return None
 
 
-def addressed_data(message: Data) -> bool:
+def addressed_data(message: Data, username: str = "") -> bool:
     blocked = {"text_mention", "phone_number", "email", "url", "text_link"}
     for entity in message.get("entities") or message.get("caption_entities") or []:
         if entity["type"] in blocked:
             return True
-        if entity["type"] == "mention" and entity["offset"] != 0:
-            return True
+        if entity["type"] == "mention":
+            text = str(message.get("text") or message.get("caption") or "")
+            start = entity["offset"] * 2
+            label = text.encode("utf-16-le")[start : start + entity["length"] * 2]
+            if (
+                not username
+                or label.decode("utf-16-le", "replace").casefold() != "@" + username.casefold()
+            ):
+                return True
     return False
 
 
@@ -118,17 +127,25 @@ async def prepare(
         context["selected"] = [s["text"][:1500] for s in selected["messages"][:3]]
         manifest.extend(selected["manifest"])
     manifest = list({ref["event_id"]: ref for ref in manifest}.values())
-    private = addressed_data(message)
+    account = await row(
+        conn, "SELECT json_extract(payload,'$.bot_username') FROM jobs WHERE id=?", (job,)
+    )
+    username = str(account[0] or "") if account else ""
+    private = addressed_data(message, username)
     for ref in manifest:
         event = await row(conn, "SELECT payload FROM events WHERE id=?", (ref["event_id"],))
         if event:
             update = json.loads(event[0])
-            private |= addressed_data(update.get("message") or update.get("edited_message") or {})
+            private |= addressed_data(
+                update.get("message") or update.get("edited_message") or {}, username
+            )
     if private and not command:
         return False
     if private:
         context = {"blocked": True}
     question = spoken[command.end() :].strip() if command else spoken
+    if username and not command:
+        question = re.sub("@" + re.escape(username) + r"\b", "", question, flags=re.I).strip()
     if command:
         raw = message["text"][command.end() : 4000].strip()
         quoted = re.fullmatch(r'(\d{4}-\d\d-\d\d)\s+(?:«([^»]+)»|“([^”]+)”|"([^"]+)")', raw)
@@ -171,6 +188,7 @@ async def classify(engine: "ResearchEngine", work: Data, context: Data) -> Inten
             subject=exact[2] or "",
             dates=[exact[1]],
             date_field="published",
+            modality=None,
             all_years=False,
             missing="",
         )
@@ -279,7 +297,9 @@ async def retrieve(engine: "ResearchEngine", work: Data, api: Archive, state: Da
     if re.search(r"https?://|@\w|[\r\n]|(?:\d[ ()\-]*){10,}", intent.subject, re.I):
         raise ValueError
     key = await asyncio.to_thread(
-        api.request_key, f"{work['job_id']}:{work['id']}:{work['created_at']}:{api.audience}"
+        api.request_key,
+        f"{work['job_id']}:{work['id']}:{work['created_at']}:"
+        f"{api.audience}:{state.get('restart', 0)}",
     )
     if not state.get("selection"):
         years = await api.send("GET", "/v1/years", key) if intent.all_years else []
@@ -314,10 +334,13 @@ async def retrieve(engine: "ResearchEngine", work: Data, api: Archive, state: Da
             state["ack"] = []
         if state["cursor"] is None:
             break
-        if len(state["seen"]) >= 500:
+        try:
+            page = await api.send("GET", path + "/items?cursor=" + state["cursor"], key)
+        except (OSError, TimeoutError, aiohttp.ClientError):
+            if not state["seen"]:
+                raise
             state["partial"] = True
             break
-        page = await api.send("GET", path + "/items?cursor=" + state["cursor"], key)
         if page["id"] != state["selection"] or page["counts"]["yes"] != state["total"]:
             raise ValueError
         rows = page["items"]
@@ -359,7 +382,9 @@ async def retrieve(engine: "ResearchEngine", work: Data, api: Archive, state: Da
         )
     if not count:
         report["notice"] = (
-            "В доступной части совпадений нет." if partial else "В архиве совпадений нет."
+            report["summary"]
+            + " "
+            + ("В доступной части совпадений нет." if partial else "В архиве совпадений нет.")
         )
     elif state["truncated"]:
         report["summary"] += " Длинные записи представлены фрагментами."
@@ -408,8 +433,21 @@ async def execute(engine: "ResearchEngine", work: Data) -> None:
             report = {"notice": "За какой год или годы посмотреть?", "intent": state["intent"]}
         else:
             async with asyncio.timeout(180):
-                report = await retrieve(engine, work, api, state)
+                try:
+                    report = await retrieve(engine, work, api, state)
+                except Expired:
+                    if state.get("restart"):
+                        raise
+                    state = {"intent": state["intent"], "restart": 1}
+                    await checkpoint(engine, work, state)
+                    report = await retrieve(engine, work, api, state)
             sources = state.get("sources", [])
+            if len(sources) > 500:
+                report["summary"] += (
+                    f" Для синтеза отобрано 500 из {len(sources)} групп по всей выборке."
+                )
+                sources = [sources[i * (len(sources) - 1) // 499] for i in range(500)]
+                report["sampled"] = True
             # Bound the model input independently of the size of the selected day.
             length = max(30, 20000 // max(1, len(sources)))
             for source in sources:

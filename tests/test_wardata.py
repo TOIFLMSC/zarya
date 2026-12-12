@@ -44,6 +44,14 @@ async def test_command_does_not_send_handles(tmp_path, monkeypatch):
         send.assert_not_called()
 
 
+def test_bot_at_end_is_not_a_private_mention():
+    from zarya.archive_research import addressed_data
+
+    msg = {"text": "🌿 @zarya_test", "entities": [{"offset": 3, "length": 11, "type": "mention"}]}
+    assert not addressed_data(msg, "Zarya_test")
+    assert addressed_data(msg, "other")
+
+
 async def test_telegram_entities_are_private(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
 
@@ -97,6 +105,7 @@ async def test_resume_after_classification(tmp_path, monkeypatch):
                     subject="",
                     dates=["02-29"],
                     date_field="published",
+                    modality=None,
                     all_years=True,
                     mode="selection",
                     missing="",
@@ -129,9 +138,21 @@ def test_address_and_dates():
         subject="",
         mode="selection",
         date_field="published",
+        modality=None,
         missing="",
     ).query([2023, 2024, 2025])
     assert query["scope"]["dates"] == [{"from": "2024-02-29", "until": "2024-03-01"}]
+    event_query = Intent(
+        route="archive",
+        dates=["2025-05-23"],
+        all_years=False,
+        subject="выставка",
+        mode="selection",
+        date_field="event",
+        modality="reported",
+        missing="",
+    ).query([])
+    assert event_query["match"]["same_event"] and event_query["match"]["modality"] == "reported"
 
 
 def configure(tmp_path, monkeypatch):
@@ -158,15 +179,22 @@ async def start(store, question):
     return dialogue, research, model, work
 
 
-@pytest.mark.parametrize("failure", ["", "missing", "timeout", "edit"])
+@pytest.mark.parametrize(
+    "failure", ["", "missing", "timeout", "edit", "long", "interrupted", "expired", "empty"]
+)
 async def test_pages(tmp_path, monkeypatch, failure):
     configure(tmp_path, monkeypatch)
     rid = str(uuid4())
     ack = set()
-    status = {"state": "ready", "counts": {"yes": 101, "uncertain": 0}, "id": rid}
+    total = 521 if failure == "long" else 0 if failure == "empty" else 101
+    status = {"state": "ready", "counts": {"yes": total, "uncertain": 0}, "id": rid}
+    if failure == "empty":
+        status.update(state="partial", coverage={"history_gaps": [1]})
+    keys = set()
 
     async def send(self, method, path, key, body=None):
         if path == "/v1/selections":
+            keys.add(key)
             assert body["match"]["text"] == "выставка"
             assert body["scope"]["dates"] == [{"from": "2025-05-23", "until": "2025-05-24"}]
             assert "999" not in json.dumps(body)
@@ -180,7 +208,15 @@ async def test_pages(tmp_path, monkeypatch, failure):
             if failure == "edit" and not pos:
                 msg = event(2, text="исправлено")["message"]
                 await store.ingest("999", "zarya_test", [{"update_id": 3, "edited_message": msg}])
-            end = min(101, pos + 10)
+            if failure == "interrupted" and pos == 80:
+                raise TimeoutError
+            if failure == "expired" and pos == 20 and len(keys) == 1:
+                from zarya.wardata import Expired
+
+                ack.clear()
+                status["id"] = str(uuid4())
+                raise Expired
+            end = min(total, pos + 10)
             return {
                 **status,
                 "items": [
@@ -195,7 +231,7 @@ async def test_pages(tmp_path, monkeypatch, failure):
                     )
                     for i in range(pos + 1, end + 1)
                 ],
-                "next_cursor": str(end) if end < 101 and failure != "missing" else None,
+                "next_cursor": str(end) if end < total and failure != "missing" else None,
             }
         if path.endswith("/ack"):
             ack.update(body["ordinals"])
@@ -216,6 +252,22 @@ async def test_pages(tmp_path, monkeypatch, failure):
         analysis = research_data["analysis"]
         if failure == "timeout":
             assert "недоступен" in analysis["notice"]
+        elif failure == "long":
+            assert len(ack) == analysis["read"] == 521
+        elif failure == "expired":
+            assert len(keys) == 2
+            assert len(ack) == analysis["read"] == 101
+        elif failure == "empty":
+            assert (
+                "истории"
+                in json.loads((await store.db.one("SELECT payload FROM outbox"))[0])["text"]
+            )
+        elif failure == "interrupted":
+            assert (
+                analysis["partial"]
+                and analysis["read"] == 80
+                and "80 из 101" in analysis["summary"]
+            )
         elif failure == "missing":
             assert analysis["partial"] and analysis["read"] == 10
         else:
@@ -278,6 +330,7 @@ async def test_context(tmp_path, monkeypatch, route):
                     subject="",
                     dates=[],
                     date_field="published",
+                    modality=None,
                     all_years=False,
                     mode="selection",
                     missing="год",
