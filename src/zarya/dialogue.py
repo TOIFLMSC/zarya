@@ -1504,7 +1504,7 @@ class DialogueEngine:
                                 stamp(),
                                 work["access_version"],
                                 index,
-                                time.time() + 0.8,
+                                time.time() + 0.8 if index else 0,
                             ),
                         )
 
