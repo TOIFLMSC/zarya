@@ -1136,11 +1136,11 @@ class ResearchEngine:
                     except ValueError:
                         discarded += 1
                         continue
-                    if direct_urls and claim["verdict"] == "uncertain":
-                        references = [url for url in references if url not in direct_urls]
                     if unread_direct.intersection(references):
                         unread_claims += 1
                         continue
+                    if direct_urls and claim["verdict"] == "uncertain":
+                        references = [url for url in references if url not in direct_urls]
                     feed_refs = claim.get("feeds", [])
                     if not isinstance(feed_refs, list):
                         raise ValueError("unknown_feed")

@@ -65,7 +65,8 @@ async def test_blocked_page_is_not_sent_without_exact_verified_public_identity(t
         assert saved["state"] == "completed" and not saved["calls"] and not model.calls
 
 
-async def test_mixed_direct_read_drops_unconfirmed_claim_from_summary_and_context(tmp_path):
+@pytest.mark.parametrize("outcome", ["supported", "uncertain"])
+async def test_mixed_direct_read_drops_unconfirmed_claim_from_context(tmp_path, outcome):
     other = "https://example.net/article"
     async with store_at(tmp_path) as store:
         _, research, model, fetch, work = await research_ready(store, f"{URL}\n{other}")
@@ -78,8 +79,8 @@ async def test_mixed_direct_read_drops_unconfirmed_claim_from_summary_and_contex
             text=json.dumps({
                 "summary": f"{unknown}. {known}", "direct_content_urls": [other],
                 "claims": [
-                    {"text": text, "kind": "fact", "verdict": "supported", "urls": [url]}
-                    for text, url in [(unknown, URL), (known, other)]
+                    {"text": text, "kind": "fact", "verdict": verdict, "urls": [url]}
+                    for text, url, verdict in [(unknown, URL, outcome), (known, other, "supported")]
                 ],
             }),
             search_actions=[{"type": "open_page", "status": "completed", "url": url}
