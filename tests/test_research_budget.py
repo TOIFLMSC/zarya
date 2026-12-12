@@ -65,6 +65,34 @@ async def test_blocked_page_is_not_sent_without_exact_verified_public_identity(t
         assert saved["state"] == "completed" and not saved["calls"] and not model.calls
 
 
+async def test_mixed_direct_read_drops_unconfirmed_claim_from_summary_and_context(tmp_path):
+    other = "https://example.net/article"
+    async with store_at(tmp_path) as store:
+        _, research, model, fetch, work = await research_ready(store, f"{URL}\n{other}")
+        fetch.fetch = AsyncMock(side_effect=lambda url: {
+            "verified_url": url, "url": None, "text": "", "coverage": "unavailable",
+            "error": "http_403",
+        })
+        unknown, known = "UNREAD_STAT_TEST", "READ_STAT_TEST"
+        model.generate = AsyncMock(return_value=ModelResult(
+            text=json.dumps({
+                "summary": f"{unknown}. {known}", "direct_content_urls": [other],
+                "claims": [
+                    {"text": text, "kind": "fact", "verdict": "supported", "urls": [url]}
+                    for text, url in [(unknown, URL), (known, other)]
+                ],
+            }),
+            search_actions=[{"type": "open_page", "status": "completed", "url": url}
+                            for url in (URL, other)],
+        ))
+        await research.execute(work)
+        async with store.db.transaction() as conn:
+            context = await research.context(conn, work["id"])
+        assert context["state"] == "completed"
+        assert [c["text"] for c in context["analysis"]["claims"]] == [known]
+        assert context["analysis"]["discarded_claims"] == 1 and unknown not in str(context)
+
+
 async def test_direct_open_does_not_accept_a_completed_open_for_another_page(tmp_path):
     async with store_at(tmp_path) as store:
         _, research, model, fetch, work = await research_ready(store, URL)

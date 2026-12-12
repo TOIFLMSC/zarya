@@ -1118,6 +1118,7 @@ class ResearchEngine:
                         available.add(u)
                 accepted_claims = []
                 discarded = 0
+                unread_claims = 0
                 for claim in analysis["claims"]:
                     if (
                         not isinstance(claim, dict)
@@ -1138,6 +1139,7 @@ class ResearchEngine:
                     if direct_urls and claim["verdict"] == "uncertain":
                         references = [url for url in references if url not in direct_urls]
                     if unread_direct.intersection(references):
+                        unread_claims += 1
                         continue
                     feed_refs = claim.get("feeds", [])
                     if not isinstance(feed_refs, list):
@@ -1193,12 +1195,15 @@ class ResearchEngine:
                 )
                 if not (searched or (direct_only and opened_direct)):
                     raise ValueError("no_completed_search")
-                if discarded:
-                    if not any(c["verdict"] != "uncertain" for c in accepted_claims):
-                        raise ValueError("unknown_source")
-                    analysis["discarded_claims"] = discarded
+                confirmed = any(c["verdict"] != "uncertain" for c in accepted_claims)
+                if discarded and not confirmed:
+                    raise ValueError("unknown_source")
+                if confirmed and (discarded or unread_claims):
+                    analysis["discarded_claims"] = discarded + unread_claims
                     analysis["summary"] = "Часть утверждений не удалось проверить по источникам."
                     analysis["needs_followup"] = False
+                elif confirmed and unread_direct:
+                    analysis["summary"] = "Часть выбранных страниц не дала нужных данных."
                 analysis["claims"] = accepted_claims
                 if direct_urls:
                     supported = {
@@ -1252,7 +1257,7 @@ class ResearchEngine:
                     analysis["source_lookup"] = source_lookup(
                         decoded.get("source_lookup"), analysis["claims"], eligible
                     )
-                    if discarded:
+                    if discarded or unread_claims:
                         analysis["source_lookup"].pop("heading", None)
             except (ValueError, TypeError, KeyError, IndexError) as exc:
                 # Fixed categories only: exception text may contain source/model content.
