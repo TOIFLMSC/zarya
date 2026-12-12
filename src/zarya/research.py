@@ -56,6 +56,7 @@ from zarya.research_plan import (
     POST_INTENT_PROMPT,
     REPLY_INTENT_PROMPT,
     REPLY_SEARCH_FOCUS,
+    direct_open_policy,
     followup_input,
     hosted_search_input,
     merge_analysis,
@@ -92,6 +93,30 @@ def ordinary_web_page(url: str) -> bool:
     except ValueError:
         return False
     return not (post_id(target) or video_id(target) or telegram_path(target))
+
+
+def direct_open_urls(sources: list[dict[str, Any]]) -> list[str]:
+    targets = []
+    for source in sources:
+        if source.get("error") != "http_403" or not source.get("verified_url"):
+            continue
+        try:
+            target = check_target(source["requested_url"])
+            reached = check_target(source["verified_url"])
+        except ValueError:
+            continue
+        if target == reached and not urlsplit(target).query and ordinary_web_page(target):
+            targets.append(target)
+    return list(dict.fromkeys(targets))
+
+
+def action_page(action: dict[str, Any]) -> str | None:
+    if action.get("type") not in {"open_page", "find_in_page"} or not action.get("url"):
+        return None
+    try:
+        return evidence_url(str(action["url"]))
+    except ValueError:
+        return None
 
 
 def source_has_evidence(source: dict[str, Any]) -> bool:
@@ -518,6 +543,7 @@ class ResearchEngine:
                 unsafe = any(
                     str(s.get("error") or "").startswith(("private", "unsafe")) for s in sources
                 )
+                direct_urls = [] if work.get("news_recheck") else direct_open_urls(sources)
                 fallback_sources = [
                     {
                         "id": s["id"],
@@ -536,7 +562,9 @@ class ResearchEngine:
                     run[0] == "read" and fallback_sources and self.adapter and not unsafe
                     and not any(source.get("linked_from") for source in sources)
                 )
-                if (run[0] == "read" and not fallback) or self.adapter is None or unsafe:
+                if (run[0] == "read" and not (fallback or direct_urls)) or (
+                    self.adapter is None or unsafe
+                ):
                     await conn.execute(
                         "UPDATE research_runs SET state=?,sources=?,error_code=?,finished_at=? "
                         "WHERE id=?",
@@ -561,7 +589,16 @@ class ResearchEngine:
                 limit = SEARCH_TOOL_LIMIT - (FOLLOWUP_TOOLS if work["can_followup"] else 0)
                 if work.get("research_reply") and work["profile"] == "answer":
                     limit = 3
-                if work.get("research_reply"):
+                direct_only = bool(direct_urls) and run[0] == "read" and not fallback
+                work["direct_open_urls"] = direct_urls
+                work["direct_open_only"] = direct_only
+                if direct_only:
+                    limit = min(limit, len(direct_urls) + 1)
+                    search_input = hosted_search_input(
+                        "Прочитай указанные страницы и кратко извлеки конкретные сведения. "
+                        "Отметь, какие данные остались недоступны.", "", [],
+                    )
+                elif work.get("research_reply"):
                     # This question was built from a fixed focus and a verified public URL.
                     search_input = {
                         "question": work["public_question"],
@@ -583,8 +620,10 @@ class ResearchEngine:
                         public_search_sources(work["sources"], sources)
                         if work.get("news_recheck")
                         else sources,
-                        links_only=bool(work["public_question"]),
+                        links_only=bool(work["public_question"] or direct_urls),
                     )
+                if direct_urls:
+                    search_input["direct_open_urls"] = direct_urls
                 request = {
                     "model": work["model"],
                     "reasoning": {"effort": work["reasoning"]},
@@ -603,6 +642,7 @@ class ResearchEngine:
                         + search_policy(limit)
                         + OUTPUT_CONTRACT
                         + (X_POLICY if any(source_post_id(s) for s in sources) else "")
+                        + (direct_open_policy(direct_only) if direct_urls else "")
                     ),
                     "input": json.dumps(search_input, ensure_ascii=False),
                 }
@@ -842,6 +882,10 @@ class ResearchEngine:
                 result.state, result.error = "invalid", "invalid_research_intent"
         async with self.store.gate, self.db.transaction() as conn:
             valid = await self.search_current(conn, work)
+            resume_read = (
+                valid and result.state == "completed" and not public_question and not chosen
+                and retained is None and bool(direct_open_urls(sources))
+            )
             updated = await conn.execute(
                 "UPDATE model_calls SET state=?,model=COALESCE(?,model),pricing_profile=?,"
                 "usage_json=?,response_id=?,request_id=?,latency_ms=?,cost_usd=?,error_code=?,"
@@ -866,7 +910,7 @@ class ResearchEngine:
             if updated.rowcount == 1:
                 next_state = (
                     "cancelled" if not valid
-                    else "fetching" if public_question or chosen
+                    else "fetching" if public_question or chosen or resume_read
                     else result.state
                 )
                 next_sources = [*sources, chosen] if valid and chosen else sources
@@ -892,7 +936,7 @@ class ResearchEngine:
         if updated.rowcount != 1 or not valid:
             return False, None
         work["public_question"] = public_question
-        return bool(public_question or chosen), chosen
+        return bool(public_question or chosen or resume_read), chosen
 
     async def retained(
         self, conn: aiosqlite.Connection, work: dict[str, Any]
@@ -933,6 +977,9 @@ class ResearchEngine:
         sources = list(sources)
         phase = work.get("phase", INITIAL)
         followup = phase == FOLLOWUP
+        direct_urls = [] if followup else work.get("direct_open_urls", [])
+        direct_only = bool(direct_urls) and work.get("direct_open_only")
+        actions = result.search_actions or []
         observed: set[str] = set()
         first_pass_urls: set[str] = work.get("date_source_urls", set())
         opened: set[str] = set()
@@ -956,24 +1003,34 @@ class ResearchEngine:
                     "claims": decoded["claims"],
                     "needs_followup": decoded.get("needs_followup") is True,
                 }
+                if direct_urls and (
+                    not actions or actions[0].get("type") != "open_page"
+                    or action_page(actions[0]) != direct_urls[0]
+                ):
+                    raise ValueError("direct_open_missing")
+                opened_direct = {
+                    action_page(action) for action in actions
+                    if action.get("type") == "open_page" and action.get("status") == "completed"
+                } & set(direct_urls)
+                skipped_direct = set(direct_urls) - opened_direct
                 blocked_x = unavailable_post_ids(sources)
                 available = {
                     evidence_url(s["url"]) for s in sources
-                    if source_has_evidence(s) and not references_post(s["url"], blocked_x)
+                    if not direct_only and source_has_evidence(s)
+                    and not references_post(s["url"], blocked_x)
                 }
                 feeds: dict[str, int] = {}
                 next_id = max((s["id"] for s in sources), default=0) + 1
-                for action in result.search_actions or []:
+                for action in actions:
                     if action.get("status") != "completed":
                         continue
+                    page = action_page(action)
+                    if direct_only and page not in opened_direct:
+                        continue
                     action_sources = list(action.get("sources") or [])
-                    if action.get("type") in {"open_page", "find_in_page"} and action.get("url"):
-                        try:
-                            opened.add(evidence_url(str(action["url"])))
-                        except ValueError:
-                            pass
-                        else:
-                            action_sources.append({"url": action["url"]})
+                    if page:
+                        opened.add(page)
+                        action_sources.append({"url": page})
                     for s in action_sources:
                         name = s.get("name")
                         if (
@@ -1004,7 +1061,9 @@ class ResearchEngine:
                             u = evidence_url(str(s.get("url", "")))
                         except ValueError:
                             continue
-                        if references_post(u, blocked_x):
+                        if references_post(u, blocked_x) or u in skipped_direct or (
+                            direct_only and u not in opened_direct
+                        ):
                             continue
                         observed.add(u)
                         if u not in available:
@@ -1025,7 +1084,9 @@ class ResearchEngine:
                         u = evidence_url(citation["url"])
                     except ValueError:
                         continue
-                    if references_post(u, blocked_x):
+                    if references_post(u, blocked_x) or u in skipped_direct or (
+                        direct_only and u not in opened_direct
+                    ):
                         continue
                     if u not in available:
                         sources.append(
@@ -1059,6 +1120,8 @@ class ResearchEngine:
                     except ValueError:
                         discarded += 1
                         continue
+                    if direct_urls and claim["verdict"] == "uncertain":
+                        references = [url for url in references if url not in direct_urls]
                     feed_refs = claim.get("feeds", [])
                     if not isinstance(feed_refs, list):
                         raise ValueError("unknown_feed")
@@ -1101,7 +1164,7 @@ class ResearchEngine:
                     accepted_claims.append(accepted)
                 if len(analysis["summary"]) > 2500:
                     raise ValueError("output_limit")
-                if not any(
+                searched = not direct_only and any(
                     a.get("status") == "completed"
                     and (
                         a.get("type") == "search"
@@ -1109,8 +1172,9 @@ class ResearchEngine:
                             followup and a.get("type") in {"open_page", "find_in_page"} and observed
                         )
                     )
-                    for a in result.search_actions or []
-                ):
+                    for a in actions
+                )
+                if not (searched or opened_direct):
                     raise ValueError("no_completed_search")
                 if discarded:
                     if not any(c["verdict"] != "uncertain" for c in accepted_claims):
@@ -1119,6 +1183,24 @@ class ResearchEngine:
                     analysis["summary"] = "Часть утверждений не удалось проверить по источникам."
                     analysis["needs_followup"] = False
                 analysis["claims"] = accepted_claims
+                if direct_urls:
+                    supported = {
+                        identifier for claim in accepted_claims if claim["verdict"] != "uncertain"
+                        for identifier in claim["source_ids"]
+                    }
+                    observed -= {
+                        s["url"] for s in sources if s.get("url") in opened_direct
+                        and s["id"] not in supported
+                    }
+                    if not searched and not supported:
+                        analysis["summary"] = (
+                            "На открытой странице не удалось прочитать нужные данные."
+                        )
+                        analysis["needs_followup"] = False
+                    sources = [
+                        s for s in sources if s.get("url") not in opened_direct
+                        or s["id"] in supported or s["coverage"] != "search_source"
+                    ]
                 if work.get("news_recheck"):
                     limit_unconfirmed_claims(
                         analysis, work["sources"][0]["requested_url"], observed
@@ -1151,6 +1233,7 @@ class ResearchEngine:
                     "unknown_feed": "unknown_source",
                     "uncited_claim": "uncited_claim",
                     "no_completed_search": "no_completed_search",
+                    "direct_open_missing": "direct_open_missing",
                     "output_limit": "output_limit",
                     "source_limit": "source_limit",
                 }
@@ -1158,6 +1241,10 @@ class ResearchEngine:
                 if exc.args and isinstance(exc.args[0], str):
                     reason = reasons.get(exc.args[0], reason)
                 analysis, state, error = None, "invalid", "invalid_evidence_" + reason
+                sources = [
+                    s for s in sources if s.get("url") not in direct_urls
+                    or s["coverage"] != "search_source"
+                ]
         async with self.store.gate, self.db.transaction() as conn:
             run = await row(
                 conn,
@@ -1218,7 +1305,6 @@ class ResearchEngine:
                         (work["id"],),
                     )
                 return None
-            actions = result.search_actions or []
             plan = None
             if followup:
                 if analysis is None:
