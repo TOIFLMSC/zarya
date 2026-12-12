@@ -79,7 +79,14 @@ async def prepare(
         return False
     command = archive_command(message)
     client = await client_for(bot, chat, grant)
-    if not command and not client:
+    if not command and (
+        not client
+        or await row(
+            conn,
+            "SELECT 1 FROM jobs WHERE id=? AND json_extract(payload,'$.archive_checked')=1",
+            (job,),
+        )
+    ):
         return False
     if await row(
         conn, "SELECT 1 FROM model_calls WHERE job_id=? AND operation='archive_route'", (job,)
@@ -122,6 +129,14 @@ async def prepare(
     if private:
         context = {"blocked": True}
     question = spoken[command.end() :].strip() if command else spoken
+    if command:
+        raw = message["text"][command.end() : 4000].strip()
+        quoted = re.fullmatch(r'(\d{4}-\d\d-\d\d)\s+(?:«([^»]+)»|“([^”]+)”|"([^"]+)")', raw)
+        if quoted and not any(
+            e["type"] in {"code", "pre", "blockquote", "expandable_blockquote"}
+            for e in message.get("entities", [])
+        ):
+            question = quoted[1] + " " + next(s for s in quoted.groups()[1:] if s)
     await conn.execute(
         "INSERT INTO research_runs(job_id,bot_id,chat_id,scope,access_version,state,mode,"
         "question,material,manifest,settings_version,model,reasoning,created_at) "
@@ -234,7 +249,15 @@ async def classify(engine: "ResearchEngine", work: Data, context: Data) -> Inten
         if current:
             await conn.execute(
                 "UPDATE research_runs SET state='fetching',material=? WHERE id=?",
-                (json.dumps({"classified": intent.model_dump() if intent else None}), work["id"]),
+                (
+                    json.dumps(
+                        {
+                            "classified": intent.model_dump() if intent else None,
+                            "explicit": context["explicit"],
+                        }
+                    ),
+                    work["id"],
+                ),
             )
     if not current or not intent:
         raise ValueError
@@ -270,6 +293,10 @@ async def retrieve(engine: "ResearchEngine", work: Data, api: Archive, state: Da
             total=run["counts"]["yes"],
             partial=run["state"] != "ready",
             gaps=run["counts"]["uncertain"],
+            errors=run["counts"].get("error", 0),
+            as_of=run.get("as_of"),
+            history_gaps=len(run.get("coverage", {}).get("history_gaps", [])),
+            sources_checked=run.get("coverage", {}).get("sources_checked"),
             seen={},
             groups={},
             last=0,
@@ -313,6 +340,10 @@ async def retrieve(engine: "ResearchEngine", work: Data, api: Archive, state: Da
         "total": state["total"],
         "partial": partial,
         "uncertain": state["gaps"],
+        "as_of": state.get("as_of"),
+        "sources_checked": state.get("sources_checked"),
+        "history_gaps": state.get("history_gaps", 0),
+        "errors": state.get("errors", 0),
         "intent": state["intent"],
         "summary": f"Прочитано {count} из {state['total']}. "
         + ("Охват неполный." if partial else "Проверен доступный архив."),
@@ -321,6 +352,11 @@ async def retrieve(engine: "ResearchEngine", work: Data, api: Archive, state: Da
         report["summary"] = f"Показано до 10 наиболее подходящих записей. Получено {count}."
         if partial:
             report["summary"] += " Охват неполный."
+    if report["history_gaps"] or report["errors"] or report["uncertain"]:
+        report["summary"] += (
+            f" Пробелов в истории каналов — {report['history_gaps']},"
+            f" ошибок — {report['errors']}, без уверенного совпадения — {report['uncertain']}."
+        )
     if not count:
         report["notice"] = (
             "В доступной части совпадений нет." if partial else "В архиве совпадений нет."
@@ -328,6 +364,23 @@ async def retrieve(engine: "ResearchEngine", work: Data, api: Archive, state: Da
     elif state["truncated"]:
         report["summary"] += " Длинные записи представлены фрагментами."
     return report
+
+
+async def resume_dialogue(engine: "ResearchEngine", work: Data) -> bool:
+    async with engine.store.gate, engine.db.transaction() as conn:
+        if not await engine.search_current(conn, work, "fetching"):
+            return False
+        await conn.execute(
+            "UPDATE jobs SET payload=json_set(payload,'$.archive_checked',1) WHERE id=?",
+            (work["job_id"],),
+        )
+        await conn.execute(
+            "UPDATE model_calls SET research_run_id=NULL "
+            "WHERE research_run_id=? AND operation='archive_route'",
+            (work["id"],),
+        )
+        await conn.execute("DELETE FROM research_runs WHERE id=?", (work["id"],))
+        return True
 
 
 async def execute(engine: "ResearchEngine", work: Data) -> None:
@@ -347,16 +400,9 @@ async def execute(engine: "ResearchEngine", work: Data) -> None:
                 else await classify(engine, work, context)
             )
             if intent.route == "normal":
-                async with engine.store.gate, engine.db.transaction() as conn:
-                    if not await engine.search_current(conn, work, "fetching"):
-                        raise ValueError
-                    await conn.execute(
-                        "UPDATE model_calls SET research_run_id=NULL "
-                        "WHERE research_run_id=? AND operation='archive_route'",
-                        (work["id"],),
-                    )
-                    await conn.execute("DELETE FROM research_runs WHERE id=?", (work["id"],))
-                return
+                if await resume_dialogue(engine, work):
+                    return
+                raise ValueError
             state = {"intent": intent.model_dump()}
         if state["intent"]["route"] == "clarify":
             report = {"notice": "За какой год или годы посмотреть?", "intent": state["intent"]}
@@ -369,7 +415,11 @@ async def execute(engine: "ResearchEngine", work: Data) -> None:
             for source in sources:
                 if len(source["text"]) > length:
                     report["excerpts"] = True
-                source["text"] = source["text"][:length]
+                body = source["text"]
+                focus = source.pop("focus", "")
+                pos = body.lower().find(focus.lower())
+                start = max(0, min(len(body) - length, pos - length // 4))
+                source["text"] = body[start : start + length]
             if report.get("excerpts"):
                 report["summary"] += " Использованы короткие выдержки из каждой публикации."
     except (
@@ -381,6 +431,13 @@ async def execute(engine: "ResearchEngine", work: Data) -> None:
         TimeoutError,
         aiohttp.ClientError,
     ):
+        if (
+            not state
+            and context.get("explicit") is False
+            and not context.get("classified")
+            and await resume_dialogue(engine, work)
+        ):
+            return
         report = {"notice": UNAVAILABLE}
         error = "archive_unavailable"
     async with engine.store.gate, engine.db.transaction() as conn:

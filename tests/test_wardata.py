@@ -204,7 +204,7 @@ async def test_pages(tmp_path, monkeypatch, failure):
 
     monkeypatch.setattr(Archive, "send", send)
     async with store_at(tmp_path) as store:
-        dialogue, research, model, work = await start(store, "/archive 2025-05-23 выставка")
+        dialogue, research, model, work = await start(store, "/archive 2025-05-23 «выставка»")
         await research.execute(work)
         if failure == "edit":
             assert not ack
@@ -223,13 +223,54 @@ async def test_pages(tmp_path, monkeypatch, failure):
             assert len(research_data["sources"]) == 51
             assert "t.me/c/" not in json.dumps(research_data)
             assert "101 из 101" in (await store.db.one("SELECT payload FROM outbox"))[0]
+            sent = await store.claim_delivery("999")
+            await store.delivery_result(sent["id"], "sent", message_id=3)
+            monkeypatch.delenv("ZARYA_WARDATA")
+            assert not await store.db.one("SELECT 1 FROM recent_messages WHERE role='assistant'")
+            await store.ingest("999", "zarya_test", [event(4, text="Привет")])
+            await run_one(dialogue)
+            assert "Выставка открыта" not in json.dumps(
+                json.loads(model.calls[-1]["input"]), ensure_ascii=False
+            )
 
 
-@pytest.mark.parametrize("route", ["clarify", "normal"])
+def test_repost_citations_and_match():
+    from zarya.research_logic import research_answer_text
+    from zarya.wardata import reduce_page
+
+    state = {"seen": {}, "groups": {}, "last": 0, "sources": [], "truncated": False}
+    rows = [
+        dict(
+            ordinal=i,
+            post_id=i,
+            revision=i,
+            published_at="2025-05-23",
+            url=f"https://t.me/newsitem/{i}",
+            excerpt="пост",
+        )
+        for i in [1, 2]
+    ]
+    reduce_page(state, rows)
+    assert len(state["sources"]) == 1
+    text = research_answer_text(
+        "[S1] [S2]",
+        dict(
+            mode="archive",
+            sources=state["sources"],
+            analysis=dict(selection="abc", summary="Публикации"),
+        ),
+        True,
+    )
+    assert all(r["url"] in text for r in rows)
+
+
+@pytest.mark.parametrize("route", ["clarify", "normal", "invalid", "unknown", "unbound"])
 async def test_context(tmp_path, monkeypatch, route):
     configure(tmp_path, monkeypatch)
     async with store_at(tmp_path) as store:
-        dialogue, research, model, work = await start(store, "Что было 23 мая?")
+        dialogue, research, model, work = await start(
+            store, "Что было 23 мая?" if route == "clarify" else "Привет, Заря"
+        )
         model.result = ModelResult(
             text=json.dumps(
                 dict(
@@ -243,13 +284,24 @@ async def test_context(tmp_path, monkeypatch, route):
                 )
             )
         )
+        if route == "unknown":
+            model.result = ModelResult(state="unknown", error="timeout")
+        if route == "unbound":
+            monkeypatch.delenv("ZARYA_WARDATA")
         await research.execute(work)
-        assert not model.calls[0].get("tools")
+        if route != "unbound":
+            assert not model.calls[0].get("tools")
         model.result = ModelResult(text="Комментарий")
         await run_one(dialogue)
         data = json.loads(model.calls[-1]["input"])
-        if route == "normal":
+        if route != "clarify":
             assert "research" not in data
+            assert not await store.db.one("SELECT 1 FROM research_runs WHERE mode='archive'")
+            assert (
+                await store.db.one(
+                    "SELECT count(*) FROM model_calls WHERE operation='archive_route'"
+                )
+            )[0] == (0 if route == "unbound" else 1)
         else:
             assert "год" in data["research"]["analysis"]["notice"]
             await store.ingest("999", "zarya_test", [event(3, text="2024 и 2025")])

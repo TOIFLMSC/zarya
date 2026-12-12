@@ -162,6 +162,9 @@ def evidence(item: Data, index: int) -> Data:
         "text": str(item.get("body", item.get("excerpt", "")))[:1200],
         "revision": item["revision"],
         "post": item.get("post_id", item.get("id")),
+        "focus": next(
+            (str(m["value"])[:256] for m in item.get("matched", []) if m.get("value")), ""
+        ),
     }
 
 
@@ -175,7 +178,7 @@ def reduce_page(state: Data, rows: list[Data]) -> None:
         state["last"] = row["ordinal"]
         seen.add(identity)
         state["seen"][identity] = row["revision"]
-        source = evidence(row, len(state["sources"]) + 1)
+        source = evidence(row, len(seen))
         body = source["text"]
         digest = hashlib.sha256(body.encode()).hexdigest()
         if body and not row.get("truncated") and digest in known:
@@ -184,7 +187,7 @@ def reduce_page(state: Data, rows: list[Data]) -> None:
                 for k in ("title", "url", "published", "revision", "post", "deleted"):
                     first[k], source[k] = source[k], first[k]
             first["reposts"].append(
-                {k: source[k] for k in ("title", "url", "published", "revision")}
+                {k: source[k] for k in ("id", "title", "url", "published", "revision")}
             )
         else:
             if body and not row.get("truncated"):

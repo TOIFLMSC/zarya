@@ -74,7 +74,9 @@ async def valid(
                 "'$.request','$.context','$.settings','$.research','$.retrieval',"
                 "'$.participant_context','$.context_budget','$.question_text',"
                 "'$.behavior','$.incoming') "
-                "FROM dialogue_runs r JOIN ancestors a ON a.id=r.id ORDER BY r.id",
+                "FROM dialogue_runs r JOIN ancestors a ON a.id=r.id "
+                "WHERE COALESCE(json_extract(r.snapshot,'$.research.mode'),'')!='archive' "
+                "ORDER BY r.id",
                 (json.dumps(sorted(roots)),),
             )
             if not roots <= {r[0] for r in parents}:

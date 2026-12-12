@@ -1235,14 +1235,16 @@ class TelegramStore:
                     conn,
                     "SELECT r.sender_id,r.thread_id,r.trigger,(r.state='completed' OR "
                     "COALESCE(json_extract(r.snapshot,'$.verbatim_quote'),0)=0) "
-                    "AND NOT COALESCE(json_extract(j.payload,'$.no_continuation'),0) "
+                    "AND NOT COALESCE(json_extract(j.payload,'$.no_continuation'),0), "
+                    "COALESCE(json_extract(r.snapshot,'$.research.mode'),'')='archive' "
                     "FROM dialogue_runs r JOIN jobs j ON j.id=r.job_id "
                     "WHERE r.job_id=? AND r.mode='live'",
                     (item[3],),
                 )
                 if run:
                     await conn.execute(
-                        "INSERT OR REPLACE INTO recent_messages VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        "INSERT OR REPLACE INTO recent_messages SELECT ?,?,?,?,?,?,?,?,?,? "
+                        "WHERE NOT ?",
                         (
                             item[0],
                             item[1],
@@ -1254,6 +1256,7 @@ class TelegramStore:
                             document["text"],
                             None,
                             time.time(),
+                            run[4],
                         ),
                     )
                     if run[3] and run[2] in {"name", "mention", "reply"}:
