@@ -79,7 +79,8 @@ def without_refreshed(
     urls = {
         source.get(field)
         for source in fresh
-        if source.get("linked_from") == "reply" and source.get("text") and not source.get("error")
+        if source.get("linked_from") == "reply" and not source.get("error")
+        and (source.get("text") or source.get("hosted_direct") is True)
         for field in ("url", "requested_url")
     }
     return [source for source in retained if source["url"] not in urls]

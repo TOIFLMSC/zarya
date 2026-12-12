@@ -702,7 +702,7 @@ async def test_selected_post_can_open_a_link_from_its_contents(tmp_path, deliver
 
 @pytest.mark.parametrize(
     "operation", [
-        "reuse", "refresh", "search", "search_injection", "offline", "expired",
+        "reuse", "refresh", "hosted_refresh", "search", "search_injection", "offline", "expired",
         "expired_during_fetch", "expired_after_refresh", "expired_after_search", "own_photo",
         "study", "source", "short_pricing",
     ],
@@ -720,6 +720,7 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
         "source": "Найди официальный документ Twilio о сроке хранения SMS.",
     }
     sent_text = "Agent Inbox работает с SMS."
+    fresh_text = "Agent Inbox теперь поддерживает звонки."
     if operation == "search_injection":
         sent_text += " PRIVATE_TEST_17"
 
@@ -730,12 +731,15 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
             source = await super().fetch(url)
             if url == x_url:
                 return {**source, "coverage": "x_post_text", "text": f"Agent Inbox: {project}"}
+            if operation == "hosted_refresh" and self.refreshed:
+                return {**source, "verified_url": url, "url": None, "text": "",
+                        "coverage": "unavailable", "error": "http_403"}
             if operation == "expired_during_fetch" and self.refreshed:
                 async with store.db.transaction() as conn:
                     await purge(conn, "id=?", (first["snapshot"]["research_id"],))
             return {
                 **source, "coverage": "metadata_only",
-                "text": "Agent Inbox теперь поддерживает звонки." if self.refreshed else excerpt,
+                "text": fresh_text if self.refreshed else excerpt,
                 "title": "Agent Inbox",
             }
 
@@ -747,6 +751,15 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
 
         async def generate(self, request):
             if request.get("tools"):
+                if operation == "hosted_refresh":
+                    self.calls.append(request)
+                    return ModelResult(text=json.dumps({
+                        "summary": fresh_text,
+                        "claims": [{"text": fresh_text, "kind": "fact", "verdict": "supported",
+                                    "urls": [project]}],
+                    }), search_actions=[
+                        {"type": "open_page", "status": "completed", "url": project},
+                    ])
                 return await super().generate(request)
             data = json.loads(request["input"])
             retained = data.get("retained_sources")
@@ -767,7 +780,7 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
                     "search", "expired_during_fetch", "expired_after_search", "short_pricing",
                 }
                 focus = "pricing" if choice == "short_pricing" else "channels"
-                refresh = choice in {"refresh", "expired", "expired_during_fetch",
+                refresh = choice in {"refresh", "hosted_refresh", "expired", "expired_during_fetch",
                                      "expired_after_refresh", "own_photo"}
                 decision = {
                     "mode": "search" if search else "read" if refresh else "reuse",
@@ -812,6 +825,7 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
         question = {
             "reuse": "А что она делает?",
             "refresh": "Открой сайт ещё раз и скажи, что она делает.",
+            "hosted_refresh": "Открой сайт ещё раз и скажи, что она делает.",
             "search": "А какие каналы поддерживает сейчас? Проверь.",
             "search_injection": "А что говорят в независимых источниках?",
             "short_pricing": "А тарифы?",
@@ -888,7 +902,7 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
             assert all("RETAINED_DETAIL_TEST" not in call["input"] for call in choose.calls)
             assert not choose.retained
             return
-        assert fetch.calls == ([project] if operation == "refresh" else [])
+        assert fetch.calls == ([project] if operation in {"refresh", "hosted_refresh"} else [])
         if operation == "short_pricing":
             (search,) = choose.calls
             (retained,) = choose.retained
@@ -901,6 +915,27 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
                        for s in provided)
         else:
             assert not choose.retained
+        if operation == "hosted_refresh":
+            (hosted,) = choose.calls
+            data = json.loads(hosted["input"])
+            assert data["direct_open_urls"] == [project]
+            assert "RETAINED_DETAIL_TEST" not in hosted["input"]
+            assert sent_text not in hosted["input"]
+            assert all(s["url"] != project for s in body["assistant_reply"]["research"])
+            fresh_source = next(s for s in body["research"]["sources"] if s["url"] == project)
+            assert fresh_source["linked_from"] == "reply" and fresh_source["hosted_direct"] is True
+            assert body["research"]["analysis"]["claims"][0]["text"] == fresh_text
+            await deliver(store, follow, 6)
+            choose.selection = "reuse"
+            await store.ingest("999", "zarya_test", [event(
+                7, text="А что именно поддерживает?", reply_to_message={"message_id": 6,
+                                                                      "from": {"id": 999}},
+            )])
+            later = await answer(dialogue, research, 7)
+            current = next(s for s in later["snapshot"]["reply_evidence"] if s["url"] == project)
+            assert current["excerpt"] == "" and current["findings"][0]["text"] == fresh_text
+            assert fetch.calls == [project] and len(choose.calls) == 1
+            return
         if operation == "search_injection":
             assert not choose.calls
             assert await store.db.all(
@@ -920,7 +955,7 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
             assert not choose.calls
         if operation == "refresh":
             refreshed_source = body["research"]["sources"][0]
-            assert refreshed_source["text"] == "Agent Inbox теперь поддерживает звонки."
+            assert refreshed_source["text"] == fresh_text
             assert all(s["url"] != project for s in body["assistant_reply"]["research"])
             assert "повторном открытии для текущего вопроса" in follow["request"]["instructions"]
             await deliver(store, follow, 6)
@@ -934,7 +969,7 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
                 assert inherited
                 assert {s["url"]: s["excerpt"] for s in inherited[1]} == {
                     x_url: f"Agent Inbox: {project}",
-                    project: "Agent Inbox теперь поддерживает звонки.",
+                    project: fresh_text,
                 }
             choose.selection = "reuse"
             for question_id in (7, 9):
@@ -946,7 +981,7 @@ async def test_reply_to_a_delivered_post_answer_uses_validated_sources(tmp_path,
                 later = await answer(dialogue, research, question_id)
                 later_evidence = later["snapshot"]["reply_evidence"]
                 current = next(source for source in later_evidence if source["url"] == project)
-                assert current["excerpt"] == "Agent Inbox теперь поддерживает звонки."
+                assert current["excerpt"] == fresh_text
                 await deliver(store, later, question_id + 1)
             assert fetch.calls == [project]
             async with store.db.transaction() as conn:

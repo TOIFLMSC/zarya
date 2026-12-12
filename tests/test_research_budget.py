@@ -79,6 +79,65 @@ async def test_direct_open_does_not_accept_a_completed_open_for_another_page(tmp
         assert saved["result"] is None and model.generate.await_count == 1
 
 
+async def test_open_only_search_cannot_cite_an_unopened_parallel_page(tmp_path):
+    selected = "https://example.net/article"
+    async with store_at(tmp_path) as store:
+        _, research, model, fetch, work = await research_ready(
+            store, "Найди ссылку на разъяснение из " + selected,
+        )
+        fetch.fetch = AsyncMock(return_value={
+            "verified_url": selected, "url": None, "text": "", "coverage": "unavailable",
+            "error": "http_403",
+        })
+        model.generate = AsyncMock(return_value=ModelResult(
+            text=json.dumps(analysis()),
+            search_actions=[{"type": "open_page", "status": "completed", "url": selected}],
+            citations=[{"url": URL}],
+        ))
+        await research.execute(work)
+        saved = await research.details(work["id"], "999")
+        assert saved["error"] == "invalid_evidence_no_completed_search"
+        assert {s.get("url") for s in saved["sources"]} == {None}
+
+
+async def test_exact_open_alone_does_not_finish_independent_research(tmp_path):
+    async with store_at(tmp_path) as store:
+        _, research, model, fetch, work = await research_ready(
+            store, "Проверь результат эксперимента по независимым источникам. Вот страница " + URL,
+        )
+        assert work["profile"] == "answer" and work["mode"] == "decide"
+        fetch.fetch = AsyncMock(return_value={
+            "verified_url": URL, "url": None, "text": "", "coverage": "unavailable",
+            "error": "http_403",
+        })
+        model.generate = AsyncMock(side_effect=[
+            ModelResult(text=json.dumps({
+                "mode": "search", "public_question": "Проверь эксперимент",
+            })),
+            ModelResult(text=json.dumps(analysis()), search_actions=[
+                {"type": "open_page", "status": "completed", "url": URL},
+            ]),
+        ])
+        await research.execute(work)
+        saved = await research.details(work["id"], "999")
+        assert saved["error"] == "invalid_evidence_no_completed_search"
+        assert saved["result"] is None and model.generate.await_count == 2
+
+
+async def test_direct_open_respects_unavailable_x_identity_across_domains(tmp_path):
+    x_url = "https://x.com/public/status/123456789"
+    other_url = "https://example.net/article/%3123456789"
+    async with store_at(tmp_path) as store:
+        _, research, model, fetch, work = await research_ready(store, f"{x_url}\n{other_url}")
+        fetch.fetch = AsyncMock(side_effect=lambda url: {
+            "verified_url": url, "url": None, "text": "", "coverage": "unavailable",
+            "error": "http_403",
+        })
+        await research.execute(work)
+        saved = await research.details(work["id"], "999")
+        assert saved["state"] == "completed" and not saved["calls"] and not model.calls
+
+
 @pytest.mark.parametrize("mode", ["read", "search"])
 async def test_reply_to_selected_link_opens_it_first_after_403(tmp_path, mode):
     async with store_at(tmp_path) as store:
@@ -100,6 +159,7 @@ async def test_reply_to_selected_link_opens_it_first_after_403(tmp_path, mode):
             })),
             ModelResult(text=json.dumps(analysis()), search_actions=[
                 {"type": "open_page", "status": "completed", "url": URL},
+                *([action()] if mode == "search" else []),
             ]),
         ])
         dialogue = DialogueEngine(store, FakeModel())

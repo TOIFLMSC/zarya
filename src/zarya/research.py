@@ -97,6 +97,7 @@ def ordinary_web_page(url: str) -> bool:
 
 def direct_open_urls(sources: list[dict[str, Any]]) -> list[str]:
     targets = []
+    blocked_posts = unavailable_post_ids(sources)
     for source in sources:
         if source.get("error") != "http_403" or not source.get("verified_url"):
             continue
@@ -105,7 +106,10 @@ def direct_open_urls(sources: list[dict[str, Any]]) -> list[str]:
             reached = check_target(source["verified_url"])
         except ValueError:
             continue
-        if target == reached and not urlsplit(target).query and ordinary_web_page(target):
+        if (
+            target == reached and not urlsplit(target).query and ordinary_web_page(target)
+            and not references_post(target, blocked_posts)
+        ):
             targets.append(target)
     return list(dict.fromkeys(targets))
 
@@ -1013,6 +1017,11 @@ class ResearchEngine:
                     if action.get("type") == "open_page" and action.get("status") == "completed"
                 } & set(direct_urls)
                 skipped_direct = set(direct_urls) - opened_direct
+                has_search_action = any(
+                    a.get("status") == "completed" and a.get("type") == "search" for a in actions
+                )
+                if direct_urls and not direct_only and not has_search_action:
+                    raise ValueError("no_completed_search")
                 blocked_x = unavailable_post_ids(sources)
                 available = {
                     evidence_url(s["url"]) for s in sources
@@ -1174,7 +1183,7 @@ class ResearchEngine:
                     )
                     for a in actions
                 )
-                if not (searched or opened_direct):
+                if not (searched or (direct_only and opened_direct)):
                     raise ValueError("no_completed_search")
                 if discarded:
                     if not any(c["verdict"] != "uncertain" for c in accepted_claims):
@@ -1188,6 +1197,17 @@ class ResearchEngine:
                         identifier for claim in accepted_claims if claim["verdict"] != "uncertain"
                         for identifier in claim["source_ids"]
                     }
+                    refreshes = {
+                        s.get("requested_url") for s in sources if s.get("linked_from") == "reply"
+                    }
+                    for source in sources:
+                        if (
+                            source["id"] in supported and source.get("url") in opened_direct
+                            and source["coverage"] == "search_source"
+                        ):
+                            source["hosted_direct"] = True
+                            if source["url"] in refreshes:
+                                source["linked_from"] = "reply"
                     observed -= {
                         s["url"] for s in sources if s.get("url") in opened_direct
                         and s["id"] not in supported
