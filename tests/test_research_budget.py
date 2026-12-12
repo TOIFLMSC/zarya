@@ -3,14 +3,215 @@ import json
 from unittest.mock import AsyncMock
 
 import pytest
-from test_dialogue import run_one
-from test_research import research_ready
-from test_telegram import store_at
+from test_dialogue import FakeModel, run_one
+from test_research import Fetch, research_ready
+from test_telegram import approve, event, store_at
 
+from zarya.dialogue import DialogueEngine
 from zarya.openai_adapter import ModelResult
+from zarya.research import ResearchEngine
 from zarya.research_plan import followup_input
 
 URL = "https://example.org/regulator/topic/"
+
+
+@pytest.mark.parametrize("has_content", [True, False])
+async def test_selected_403_page_is_opened_in_the_hosted_tool(tmp_path, has_content):
+    async with store_at(tmp_path) as store:
+        dialogue, research, model, fetch, work = await research_ready(store, URL)
+        fetch.fetch = AsyncMock(return_value={
+            "verified_url": URL, "url": None, "text": "", "coverage": "unavailable",
+            "error": "http_403",
+        })
+        work["material"] = "PRIVATE_MATERIAL_SENTINEL"
+        work["question"] = "PRIVATE_QUESTION_SENTINEL"
+        data = analysis() | {"direct_content_urls": [URL]}
+        if not has_content:
+            data["direct_content_urls"] = []
+            data["summary"] = "Только меню"
+            data["claims"][0]["text"] = "В доступном тексте нет содержательных данных."
+        model.generate = AsyncMock(return_value=ModelResult(
+            text=json.dumps(data),
+            search_actions=[{"type": "open_page", "status": "completed", "url": URL}],
+            citations=[{"url": URL}],
+        ))
+        await research.execute(work)
+        request = model.generate.call_args.args[0]
+        assert json.loads(request["input"])["direct_open_urls"] == [URL]
+        assert "SENTINEL" not in request["input"]
+        assert request["tools"][0]["type"] == "web_search"
+        saved = await research.details(work["id"], "999")
+        assert saved["mode"] == "read" and saved["state"] == "completed"
+        assert saved["actions"][0]["url"] == URL
+        assert any(s.get("error") == "http_403" for s in saved["sources"])
+        assert bool(saved["result"]["claims"]) == has_content
+        has_evidence = any(s.get("url") == URL and not s.get("error") for s in saved["sources"])
+        assert has_evidence == has_content
+        assert model.generate.await_count == 1
+        assert await run_one(dialogue)
+
+
+@pytest.mark.parametrize("other", [URL + "?token=LOCAL_SENTINEL", "https://example.net/redirect"])
+async def test_blocked_page_is_not_sent_without_exact_verified_public_identity(tmp_path, other):
+    requested = other if "?" in other else URL
+    async with store_at(tmp_path) as store:
+        _, research, model, fetch, work = await research_ready(store, requested)
+        fetch.fetch = AsyncMock(return_value={
+            "verified_url": other, "url": None, "text": "", "coverage": "unavailable",
+            "error": "http_403",
+        })
+        await research.execute(work)
+        saved = await research.details(work["id"], "999")
+        assert saved["state"] == "completed" and not saved["calls"] and not model.calls
+
+
+@pytest.mark.parametrize("outcome", ["supported", "uncertain"])
+async def test_mixed_direct_read_drops_unconfirmed_claim_from_context(tmp_path, outcome):
+    other = "https://example.net/article"
+    async with store_at(tmp_path) as store:
+        _, research, model, fetch, work = await research_ready(store, f"{URL}\n{other}")
+        fetch.fetch = AsyncMock(side_effect=lambda url: {
+            "verified_url": url, "url": None, "text": "", "coverage": "unavailable",
+            "error": "http_403",
+        })
+        unknown, known = "UNREAD_STAT_TEST", "READ_STAT_TEST"
+        model.generate = AsyncMock(return_value=ModelResult(
+            text=json.dumps({
+                "summary": f"{unknown}. {known}", "direct_content_urls": [other],
+                "claims": [
+                    {"text": text, "kind": "fact", "verdict": verdict, "urls": [url]}
+                    for text, url, verdict in [(unknown, URL, outcome), (known, other, "supported")]
+                ],
+            }),
+            search_actions=[{"type": "open_page", "status": "completed", "url": url}
+                            for url in (URL, other)],
+        ))
+        await research.execute(work)
+        async with store.db.transaction() as conn:
+            context = await research.context(conn, work["id"])
+        assert context["state"] == "completed"
+        assert [c["text"] for c in context["analysis"]["claims"]] == [known]
+        assert context["analysis"]["discarded_claims"] == 1 and unknown not in str(context)
+
+
+async def test_direct_open_does_not_accept_a_completed_open_for_another_page(tmp_path):
+    async with store_at(tmp_path) as store:
+        _, research, model, fetch, work = await research_ready(store, URL)
+        fetch.fetch = AsyncMock(return_value={
+            "verified_url": URL, "url": None, "text": "", "coverage": "unavailable",
+            "error": "http_403",
+        })
+        model.generate = AsyncMock(return_value=ModelResult(
+            text=json.dumps(analysis()),
+            search_actions=[{"type": "open_page", "status": "completed", "url": URL + "other"}],
+            citations=[{"url": URL}],
+        ))
+        await research.execute(work)
+        saved = await research.details(work["id"], "999")
+        assert saved["error"] == "invalid_evidence_direct_open_missing"
+        assert saved["result"] is None and model.generate.await_count == 1
+
+
+async def test_open_only_search_cannot_cite_an_unopened_parallel_page(tmp_path):
+    selected = "https://example.net/article"
+    async with store_at(tmp_path) as store:
+        _, research, model, fetch, work = await research_ready(
+            store, "Найди ссылку на разъяснение из " + selected,
+        )
+        fetch.fetch = AsyncMock(return_value={
+            "verified_url": selected, "url": None, "text": "", "coverage": "unavailable",
+            "error": "http_403",
+        })
+        model.generate = AsyncMock(return_value=ModelResult(
+            text=json.dumps(analysis()),
+            search_actions=[{"type": "open_page", "status": "completed", "url": selected}],
+            citations=[{"url": URL}],
+        ))
+        await research.execute(work)
+        saved = await research.details(work["id"], "999")
+        assert saved["error"] == "invalid_evidence_no_completed_search"
+        assert {s.get("url") for s in saved["sources"]} == {None}
+
+
+async def test_exact_open_alone_does_not_finish_independent_research(tmp_path):
+    async with store_at(tmp_path) as store:
+        _, research, model, fetch, work = await research_ready(
+            store, "Проверь результат эксперимента по независимым источникам. Вот страница " + URL,
+        )
+        assert work["profile"] == "answer" and work["mode"] == "decide"
+        fetch.fetch = AsyncMock(return_value={
+            "verified_url": URL, "url": None, "text": "", "coverage": "unavailable",
+            "error": "http_403",
+        })
+        model.generate = AsyncMock(side_effect=[
+            ModelResult(text=json.dumps({
+                "mode": "search", "public_question": "Проверь эксперимент",
+            })),
+            ModelResult(text=json.dumps(analysis()), search_actions=[
+                {"type": "open_page", "status": "completed", "url": URL},
+            ]),
+        ])
+        await research.execute(work)
+        saved = await research.details(work["id"], "999")
+        assert saved["error"] == "invalid_evidence_no_completed_search"
+        assert saved["result"] is None and model.generate.await_count == 2
+
+
+async def test_direct_open_respects_unavailable_x_identity_across_domains(tmp_path):
+    x_url = "https://x.com/public/status/123456789"
+    other_url = "https://example.net/article/%3123456789"
+    async with store_at(tmp_path) as store:
+        _, research, model, fetch, work = await research_ready(store, f"{x_url}\n{other_url}")
+        fetch.fetch = AsyncMock(side_effect=lambda url: {
+            "verified_url": url, "url": None, "text": "", "coverage": "unavailable",
+            "error": "http_403",
+        })
+        await research.execute(work)
+        saved = await research.details(work["id"], "999")
+        assert saved["state"] == "completed" and not saved["calls"] and not model.calls
+
+
+@pytest.mark.parametrize("mode", ["read", "search"])
+async def test_reply_to_selected_link_opens_it_first_after_403(tmp_path, mode):
+    async with store_at(tmp_path) as store:
+        await store.ingest("999", "zarya_test", [event(1, -100)])
+        await approve(store, "group", "-100")
+        post = event(2, -100, URL + "\nPRIVATE_POST_SENTINEL")
+        ask = event(3, -100, "Заря, что на этой странице?", reply_to_message={"message_id": 2})
+        await store.ingest("999", "zarya_test", [post, ask])
+        fetch = Fetch()
+        fetch.fetch = AsyncMock(return_value={
+            "verified_url": URL, "url": None, "text": "", "coverage": "unavailable",
+            "error": "http_403",
+        })
+        model = FakeModel()
+        model.generate = AsyncMock(side_effect=[
+            ModelResult(text=json.dumps({
+                "mode": mode, "link_id": None,
+                "public_question": "Что объясняется в документе?" if mode == "search" else "",
+            })),
+            ModelResult(
+                text=json.dumps(analysis() | {"direct_content_urls": [URL]}),
+                search_actions=[{"type": "open_page", "status": "completed", "url": URL},
+                                *([action()] if mode == "search" else [])],
+            ),
+        ])
+        dialogue = DialogueEngine(store, FakeModel())
+        dialogue.research = research = ResearchEngine(store, model, fetch)
+        assert (await dialogue.claim("999"))["skip"]
+        assert (await dialogue.claim("999"))["skip"]
+        work = await research.claim("999")
+        assert work["mode"] == "decide"
+        await research.execute(work)
+        intent = model.generate.await_args_list[0].args[0]
+        assert intent["text"]["format"]["schema"]["properties"]["link_id"] == {"type": "null"}
+        hosted = model.generate.await_args_list[1].args[0]
+        assert json.loads(hosted["input"])["direct_open_urls"] == [URL]
+        assert "PRIVATE_POST_SENTINEL" not in hosted["input"]
+        saved = await research.details(work["id"], "999")
+        assert saved["state"] == "completed" and saved["mode"] == mode
+        assert [call["phase"] for call in saved["calls"]] == ["research_intent", "research_initial"]
+        assert await run_one(dialogue)
 
 
 def analysis():
@@ -146,12 +347,12 @@ async def test_blocked_article_multihop_primary_source_reaches_requested_reply(t
                     }
                 ),
                 search_actions=[
-                    action(url="https://example.org/news"),
                     {
                         "type": "open_page",
                         "status": "completed",
                         "url": "https://example.org/news/123",
                     },
+                    action(url="https://example.org/news"),
                     action(),
                     {"type": "open_page", "status": "completed", "url": URL},
                 ],
@@ -164,7 +365,7 @@ async def test_blocked_article_multihop_primary_source_reaches_requested_reply(t
         assert "Не повторяй одинаковое неудачное открытие" in request["instructions"]
         assert "Цель исследования задаёт текущий question" in request["instructions"]
         assert "не трать поиск на прежнюю тему вместо нового вопроса" in request["instructions"]
-        assert set(json.loads(request["input"])) == {"question", "provided_material", "sources"}
+        assert json.loads(request["input"])["direct_open_urls"] == ["https://example.org/news/123"]
         detail = await research.details(work["id"], "999")
         assert detail["state"] == "completed"
         assert detail["result"]["source_lookup"]["kind"] == "official_section"
