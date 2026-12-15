@@ -124,14 +124,7 @@ async def pending_edit(
     )
     if blocked:
         return None
-    binding: dict[str, Any] = {}
-    if payload.get("tentative"):
-        binding["tentative"] = True
-    if payload.get("group_post"):
-        binding["group_post"] = payload["group_post"]
-        binding["keep_addressed"] = True
-    if payload.get("no_continuation"):
-        binding["no_continuation"] = True
+    binding = group_routing.edit_binding(payload, message["message_id"])
     if payload.get("forward_relation_id") and (
         relation := await private_forward.editable_relation(conn, job_id)
     ):
@@ -599,8 +592,16 @@ class TelegramStore:
                         (bot_id, subject, message["message_id"], event_id, access[1]),
                     )
                     kept_batch_edit = False
+                    batch_binding: dict[str, Any] = {}
                     if batch_member and batch_member[2]:
                         leader = batch_member[0]
+                        # remove() may promote a different member or retire the job.
+                        original_job = await row(
+                            conn, "SELECT payload FROM jobs WHERE id=?", (leader,)
+                        )
+                        batch_binding = group_routing.edit_binding(
+                            json.loads(original_job[0]), message["message_id"]
+                        )
                         kept_batch_edit = trigger != "other_addressee" and message_batches.eligible(
                             message, settings
                         )
@@ -780,7 +781,10 @@ class TelegramStore:
                                 (bot_id, subject, thread_id or 0, sender_id),
                             )
                     tentative = self.group_routing and trigger == "continuation" and not edited
-                    if not service_text and not tentative:
+                    edited_candidate = batch_binding.get("tentative") or (
+                        replacement and replacement[2].get("tentative")
+                    )
+                    if not service_text and not tentative and not edited_candidate:
                         from zarya.task_state import observe as observe_task
                         from zarya.verbatim_quote import match as quote_request
 
@@ -872,7 +876,7 @@ class TelegramStore:
                     if service_text is not None:
                         payload["service_text"] = service_text
                     if batch_member:
-                        old_job, old_trigger, open_batch = batch_member
+                        _, old_trigger, open_batch = batch_member
                         if (
                             not open_batch or kept_batch_edit or not message.get("text")
                             or trigger == "other_addressee"
@@ -882,13 +886,7 @@ class TelegramStore:
                             old_trigger if old_trigger in message_batches.DIRECT else "continuation"
                         )
                         payload["keep_addressed"] = True
-                        if await row(
-                            conn,
-                            "SELECT 1 FROM jobs WHERE id=? "
-                            "AND json_extract(payload,'$.no_continuation')",
-                            (old_job,),
-                        ):
-                            payload["no_continuation"] = True
+                        payload.update(batch_binding)
                     if batch:
                         payload["photo_batch_id"] = batch
                         if album_job:

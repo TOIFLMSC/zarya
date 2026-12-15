@@ -13,6 +13,14 @@ from zarya.source_material import FORWARD_QUESTION_WAIT, accepted, one
 from zarya.telegram_content import forwarded
 
 
+def edit_binding(data: dict[str, Any], mid: int) -> dict[str, Any]:
+    """Preserve the series' audience guard but only the edited author's own post."""
+    binding = {k: True for k in ("no_continuation", "tentative") if data.get(k)}
+    if data.get("message_id") == mid and data.get("group_post"):
+        return {**binding, "group_post": data["group_post"], "keep_addressed": True}
+    return binding
+
+
 async def attach(
     conn: aiosqlite.Connection,
     bot: str,

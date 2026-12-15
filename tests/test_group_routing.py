@@ -321,3 +321,30 @@ async def test_edit_of_comment_before_group_claim_keeps_pair(tmp_path):
         body = json.loads(work["request"]["input"])
         assert "другой вопрос" in body["current_message"]["text"]
         assert body["selected_material"]["messages"][0]["message_id"] == 6
+
+
+@pytest.mark.parametrize("paired", [False, True])
+async def test_edit_leaving_batch_preserves_implicit_audience_and_material(tmp_path, paired):
+    async with store_at(tmp_path) as store:
+        engine, router = await setup_group(store)
+        now = int(time.time())
+        events = [chat_message(5, "Просто делюсь", now)]
+        if paired:
+            events.append(post(6, now))
+        await store.ingest("999", "zarya_test", events)
+        assert await store.db.one("SELECT 1 FROM text_batch_members WHERE message_id=5")
+        edit = chat_message(5, "Просто делюсь https://example.org", now)
+        await store.ingest(
+            "999", "zarya_test", [{"update_id": 7, "edited_message": edit["message"]}]
+        )
+        assert not await store.db.one("SELECT 1 FROM text_batch_members WHERE message_id=5")
+        await drain(engine)
+        assert not await store.db.one("SELECT 1 FROM outbox WHERE state='pending'")
+        assert len(router.calls) == 1
+        body = json.loads(router.calls[0]["input"])
+        assert "example.org" in body["question"]
+        forward = body["conversation"]["forward"]
+        if paired:
+            assert forward["id"] == 6
+        else:
+            assert forward is None
