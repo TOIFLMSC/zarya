@@ -66,7 +66,8 @@ async def collect(
     key = (bot, chat, payload["thread_id"] or 0, payload["sender_id"], grant)
     current = await one(
         conn,
-        "SELECT b.job_id,b.opened_at,json_extract(j.payload,'$.tentative') "
+        "SELECT b.job_id,b.opened_at,json_extract(j.payload,'$.tentative'),"
+        "json_extract(j.payload,'$.trigger') "
         "FROM text_batches b JOIN jobs j ON j.id=b.job_id "
         "WHERE b.bot_id=? AND b.chat_id=? AND b.thread_id=? AND b.sender_id=? "
         "AND b.access_version=? AND b.sealed=0 AND b.ready_at>? "
@@ -77,7 +78,10 @@ async def collect(
         (*key, now, message_date - MAX_WAIT, message_date - QUIET, message_date, MAX_MEMBERS),
     )
     trigger = payload["trigger"]
-    if current and bool(current[2]) != bool(payload.get("tentative")):
+    if current and trigger != "ambient" and (
+        bool(current[2]) != bool(payload.get("tentative"))
+        or current[2] and (current[3] == "continuation") != (trigger == "continuation")
+    ):
         # A possible continuation must never decide whether a direct question is answered.
         await conn.execute("UPDATE text_batches SET ready_at=0 WHERE job_id=?", (current[0],))
         current = None
@@ -96,7 +100,7 @@ async def collect(
             (leader, *key, now, now + QUIET, message_date, message_date),
         )
     else:
-        leader, opened_at, _ = current
+        leader, opened_at, _, _ = current
         await conn.execute(
             "UPDATE text_batches SET ready_at=?,last_message_at=? WHERE job_id=?",
             (min(opened_at + MAX_WAIT, now + QUIET), message_date, leader),
