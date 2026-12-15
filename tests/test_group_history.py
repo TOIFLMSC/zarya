@@ -20,6 +20,7 @@ class HistoryModel(FakeModel):
     def __init__(self):
         super().__init__(ModelResult(text="Обычный ответ."))
         self.plan = {
+            "assessment": False,
             "use_history": True,
             "follow_up": False,
             "period": "today",
@@ -38,7 +39,13 @@ class HistoryModel(FakeModel):
         self.calls.append(request)
         name = request.get("text", {}).get("format", {}).get("name")
         if name == "group_history_intent":
-            return ModelResult(text=json.dumps(self.plan))
+            data = dict(self.plan)
+            body = json.loads(request["input"])
+            if "conversation" in body:
+                data.update(audience="zarya", related=False, previous=False, series=[])
+            if "question_ids" in body:
+                data["addressed_ids"] = body["question_ids"]
+            return ModelResult(text=json.dumps(data))
         if name == "group_history_scope":
             return ModelResult(text=json.dumps(self.scope))
         if name == "group_history_audit":

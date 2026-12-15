@@ -18,13 +18,20 @@ class Router(HistoryModel):
     audience = "group"
     related = True
     previous = False
+    name_audience = "zarya"
+    series = ()
 
     async def generate(self, request):
         if request["text"]["format"]["name"] == "group_history_intent":
             self.calls.append(request)
             data = dict(self.plan, use_history=False, period=None, limit=None)
-            if "conversation" in json.loads(request["input"]):
-                data.update(audience=self.audience, related=self.related, previous=self.previous)
+            body = json.loads(request["input"])
+            if "conversation" in body:
+                named = body["conversation"]["trigger"] in ("name", "mention")
+                data.update(audience=self.name_audience if named else self.audience,
+                            related=self.related, previous=self.previous, series=self.series)
+            if "question_ids" in body:
+                data["addressed_ids"] = body["question_ids"]
             return ModelResult(text=json.dumps(data))
         self.calls.append(request)
         return result(text="Ответ по предыдущей теме")

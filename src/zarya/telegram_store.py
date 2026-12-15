@@ -235,7 +235,7 @@ class TelegramStore:
                 "WHERE state='started' AND (run_id IN "
                 "(SELECT id FROM dialogue_runs WHERE bot_id=?) "
                 "OR operation IN ('forward_relation','group_history_intent','group_history_scope',"
-                "'group_history_audit') "
+                "'group_history_audit','group_history_repair') "
                 "AND COALESCE(job_id,request_job_id) IN (SELECT j.id FROM jobs j "
                 "JOIN events e ON e.id=j.event_id WHERE e.bot_id=?))",
                 (bot_id, bot_id),
@@ -780,7 +780,11 @@ class TelegramStore:
                                 "WHERE bot_id=? AND chat_id=? AND thread_id=? AND sender_id=?",
                                 (bot_id, subject, thread_id or 0, sender_id),
                             )
-                    tentative = self.group_routing and trigger == "continuation" and not edited
+                    tentative = bool(
+                        self.group_routing and scope == "group" and not edited
+                        and message.get("text")
+                        and (trigger == "continuation" or trigger in {"name", "mention"})
+                    )
                     edited_candidate = batch_binding.get("tentative") or (
                         replacement and replacement[2].get("tentative")
                     )

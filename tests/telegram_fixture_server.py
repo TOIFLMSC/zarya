@@ -27,7 +27,12 @@ class BrowserModel:
     async def generate(self, request):
         await asyncio.sleep(0.1)
         if request.get("text", {}).get("format", {}).get("name") == "group_history_intent":
+            body = json.loads(request["input"])
             return ModelResult(text=json.dumps({
+                "assessment": False,
+                **({"audience": "zarya", "related": False, "previous": False, "series": []}
+                   if "conversation" in body else {}),
+                **({"addressed_ids": body["question_ids"]} if "question_ids" in body else {}),
                 "use_history": False, "follow_up": False, "period": None,
                 "limit": None, "focus": "", "attribution": False, "reply_only": False,
             }), usage={"input_tokens": 90, "output_tokens": 30})
