@@ -87,6 +87,22 @@ async def attach(
         or time.time() - datetime.fromisoformat(created).timestamp() > 60
     ):
         return
+    if owner := data.get("covered_by"):
+        if state != "done" or not data.get("tentative"):
+            return
+        # This fragment already contributed to another answer. A late post may
+        # replace that answer only while every part is still waiting for delivery.
+        delivery = await one(
+            conn,
+            "SELECT count(*),sum(state='pending') FROM outbox WHERE job_id=? "
+            "AND bot_id=? AND chat_id=? AND access_version=?",
+            (owner, bot, chat, grant),
+        )
+        if not delivery or not delivery[0] or delivery[0] != delivery[1]:
+            return
+        await conn.execute("UPDATE outbox SET state='cancelled' WHERE job_id=?", (owner,))
+        await conn.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (owner,))
+        data.pop("covered_by")
     if member and data["message_id"] != mid:
         # The final text belongs to this forward. Keep the earlier questions in their series.
         if not member[2]:
@@ -175,14 +191,15 @@ async def attach(
 async def cover_fragments(conn: aiosqlite.Connection, work: dict[str, Any]) -> None:
     """Only consume pending, standalone implicit fragments of this exact answered turn."""
     await conn.executemany(
-        "UPDATE jobs SET state='done' WHERE event_id=? AND kind='telegram' "
+        "UPDATE jobs SET state='done',payload=json_set(payload,'$.covered_by',?) "
+        "WHERE event_id=? AND kind='telegram' "
         "AND state='pending' AND attempts=0 AND access_version=? "
         "AND json_extract(payload,'$.trigger')='continuation' "
         "AND json_extract(payload,'$.tentative')=1 "
         "AND json_extract(payload,'$.group_post') IS NULL "
         "AND NOT EXISTS (SELECT 1 FROM text_batch_members m WHERE m.job_id=jobs.id "
         "AND m.event_id!=jobs.event_id)",
-        [(event, work["access_version"]) for event in work["series_events"]],
+        [(work["job_id"], event, work["access_version"]) for event in work["series_events"]],
     )
 
 

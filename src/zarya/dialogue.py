@@ -337,7 +337,7 @@ class DialogueEngine:
                 and not payload.get("service_reply")
                 and not forwarded(message)
                 and bool(message.get("text"))
-                and (not quote or (tentative and self.adapter is not None))
+                and (not quote or (trigger == "continuation" and self.adapter is not None))
             ):
                 intent = payload.get("group_history_intent")
                 scope_check = bool(
@@ -1323,7 +1323,8 @@ class DialogueEngine:
                 "snapshot": snapshot,
                 "series_events": [
                     ref["event_id"] for ref in (intent or {}).get("neighbour_refs", [])
-                    if neighbours and ref["message_id"] in (intent or {}).get("series", [])
+                    if neighbours and not candidate and not current_messages
+                    and ref["message_id"] in (intent or {}).get("series", [])
                 ],
                 "timings": measured,
                 "allow_reply_lookup": bool(

@@ -4,7 +4,8 @@ import time
 import pytest
 from test_dialogue import drain
 from test_group_history import HistoryModel, answer_group, chat_message, make_ready, ready
-from test_group_routing import setup_group
+from test_group_routing import post, setup_group
+from test_source_material import deliver
 from test_telegram import store_at
 
 from zarya.dialogue import DialogueEngine
@@ -267,3 +268,95 @@ async def test_mixed_series_only_replies_to_selected_question(tmp_path):
         assert await store.db.all(
             "SELECT json_extract(payload,'$.reply_id') FROM outbox WHERE state='pending'"
         ) == [(6,)]
+
+
+async def test_explicit_quote_stays_local_with_group_router_enabled(tmp_path):
+    async with store_at(tmp_path) as store:
+        engine, router = await setup_group(store)
+        await store.ingest(
+            "999",
+            "zarya_test",
+            [
+                chat_message(
+                    5,
+                    "Заря, процитируй это сообщение дословно.",
+                    int(time.time()),
+                    reply_to_message={"message_id": 3},
+                ),
+            ],
+        )
+        await make_ready(store)
+        await drain(engine)
+        assert not router.calls
+        assert await store.db.one(
+            "SELECT json_extract(payload,'$.text') FROM outbox WHERE state='pending'"
+        ) == ("Заря, какие критерии?",)
+
+
+@pytest.mark.parametrize("sent", [True, False])
+@pytest.mark.parametrize("batches", [True, False])
+async def test_late_post_on_covered_fragment_preserves_one_reply(tmp_path, sent, batches):
+    async with store_at(tmp_path) as store:
+        engine, router = await setup_group(store, batches=batches)
+        router.audience, router.series = "zarya", [6]
+        now = int(time.time())
+        await store.ingest(
+            "999",
+            "zarya_test",
+            [
+                chat_message(5, "Как тебе", now - 3),
+                chat_message(6, "вот это?", now),
+            ],
+        )
+        work = await answer_group(store, engine, None, 5)
+        if sent:
+            await deliver(store, work, 8)
+        await store.ingest("999", "zarya_test", [post(7, now)])
+        await drain(engine)
+        rows = await store.db.all(
+            "SELECT json_extract(payload,'$.reply_id') FROM outbox WHERE state='pending'"
+        )
+        assert rows == ([] if sent else [(6,)])
+        if not sent:
+            assert "студий" in router.calls[-1]["input"]
+
+
+async def test_assessment_audit_sees_reply_anchor_outside_claimed_sources(tmp_path):
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        model = Discussion()
+        model.approved = []
+        engine = DialogueEngine(store, model, group_history_offset="+03:00")
+        now = int(time.time())
+        await store.ingest(
+            "999",
+            "zarya_test",
+            [
+                chat_message(2, "В первый раз прошло", now, sender=71, name="Аня"),
+                chat_message(
+                    3,
+                    "Я сомневаюсь",
+                    now,
+                    sender=72,
+                    name="Илья",
+                    reply_to_message={"message_id": 2},
+                ),
+                chat_message(4, "А теперь нет", now, sender=71, name="Аня"),
+                chat_message(
+                    5,
+                    "У меня стабильно",
+                    now,
+                    sender=72,
+                    name="Илья",
+                    reply_to_message={"message_id": 4},
+                ),
+                chat_message(6, "Заря, кто тут прав?", now, reply_to_message={"message_id": 5}),
+            ],
+        )
+        await answer_group(store, engine, None, 6)
+        audit = json.loads(model.calls[-1]["input"])
+        assert audit["anchor_id"] == 5
+        assert audit["anchor"]["text"] == "У меня стабильно"
+        assert audit["anchor"]["reply_to"] == 4
+        assert audit["anchor"]["speaker_name"] == "Илья"
+        assert audit["anchor_parent"]["text"] == "А теперь нет"
