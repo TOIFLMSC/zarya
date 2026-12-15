@@ -293,9 +293,9 @@ async def test_explicit_quote_stays_local_with_group_router_enabled(tmp_path):
         ) == ("Заря, какие критерии?",)
 
 
-@pytest.mark.parametrize("sent", [True, False])
+@pytest.mark.parametrize("phase", ["sent", "pending", "preflight", "generating"])
 @pytest.mark.parametrize("batches", [True, False])
-async def test_late_post_on_covered_fragment_preserves_one_reply(tmp_path, sent, batches):
+async def test_late_post_on_covered_fragment_preserves_one_reply(tmp_path, phase, batches):
     async with store_at(tmp_path) as store:
         engine, router = await setup_group(store, batches=batches)
         router.audience, router.series = "zarya", [6]
@@ -308,16 +308,34 @@ async def test_late_post_on_covered_fragment_preserves_one_reply(tmp_path, sent,
                 chat_message(6, "вот это?", now),
             ],
         )
-        work = await answer_group(store, engine, None, 5)
-        if sent:
-            await deliver(store, work, 8)
-        await store.ingest("999", "zarya_test", [post(7, now)])
+        if phase in {"preflight", "generating"}:
+            await make_ready(store)
+            await engine.execute(await engine.claim("999"))
+            started = await engine.claim("999")
+            assert started["series_events"]
+            if phase == "preflight":
+                await store.ingest("999", "zarya_test", [post(7, now)])
+            else:
+                original = router.generate
+
+                async def arrive_during_call(request):
+                    router.generate = original
+                    await store.ingest("999", "zarya_test", [post(7, now)])
+                    return await original(request)
+
+                router.generate = arrive_during_call
+            await engine.execute(started)
+        else:
+            work = await answer_group(store, engine, None, 5)
+            if phase == "sent":
+                await deliver(store, work, 8)
+            await store.ingest("999", "zarya_test", [post(7, now)])
         await drain(engine)
         rows = await store.db.all(
             "SELECT json_extract(payload,'$.reply_id') FROM outbox WHERE state='pending'"
         )
-        assert rows == ([] if sent else [(6,)])
-        if not sent:
+        assert rows == ([] if phase == "sent" else [(6,)])
+        if phase != "sent":
             assert "студий" in router.calls[-1]["input"]
 
 

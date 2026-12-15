@@ -188,6 +188,20 @@ async def attach(
     await conn.execute("UPDATE text_batches SET ready_at=0 WHERE job_id=?", (jid,))
 
 
+async def series_current(conn: aiosqlite.Connection, work: dict[str, Any]) -> bool:
+    """A post arriving during generation can turn a fragment into a separate request."""
+    if not work.get("series_events"):
+        return True
+    return not await one(
+        conn,
+        "SELECT 1 FROM jobs WHERE event_id IN (SELECT value FROM json_each(?)) "
+        "AND kind='telegram' AND access_version=? AND json_extract(payload,'$.tentative')=1 "
+        "AND json_extract(payload,'$.trigger')='continuation' "
+        "AND json_extract(payload,'$.group_post') IS NOT NULL LIMIT 1",
+        (json.dumps(work["series_events"]), work["access_version"]),
+    )
+
+
 async def cover_fragments(conn: aiosqlite.Connection, work: dict[str, Any]) -> None:
     """Only consume pending, standalone implicit fragments of this exact answered turn."""
     await conn.executemany(

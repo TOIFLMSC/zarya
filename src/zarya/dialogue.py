@@ -1437,6 +1437,9 @@ class DialogueEngine:
                 allowed = allowed and await self.research.valid(
                     conn, work["snapshot"]["research_id"]
                 )
+            if allowed and live and not await group_routing.series_current(conn, work):
+                allowed = False
+                result.error = "context_changed"
             state = result.state if allowed else "cancelled"
             bstate = work["snapshot"].get("behavior")
             if live and bstate:
@@ -1630,6 +1633,8 @@ class DialogueEngine:
         """Final guard before each network transmission, and after slow counting/preparation."""
         from zarya.memory_context import valid_snapshot
 
+        if not await group_routing.series_current(conn, work):
+            return False
         persisted = await row(
             conn, "SELECT state,snapshot FROM dialogue_runs WHERE id=?", (work["run_id"],)
         )
