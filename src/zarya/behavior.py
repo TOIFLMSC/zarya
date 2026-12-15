@@ -88,7 +88,8 @@ async def policy(conn: aiosqlite.Connection, bot: str, chat: str) -> dict[str, A
         "SELECT mode,chance_percent,version FROM group_behavior WHERE bot_id=? AND chat_id=?",
         (bot, chat),
     )
-    return dict(zip(("mode", "chance_percent", "version"), value or ("off", 5, 0), strict=True))
+    default = "live" if chat.startswith("-") else "off"
+    return dict(zip(("mode", "chance_percent", "version"), value or (default, 5, 0), strict=True))
 
 
 def eligible(message: dict[str, Any]) -> bool:
@@ -168,6 +169,14 @@ def configure(
     request["input"] = json.dumps(data, ensure_ascii=False)
     request["text"] = {**request["text"], "format": plan_format()}
     request["instructions"] += prompts.text("behavior.plan")
+    if state["mode"] in {"shadow", "live"}:
+        request["instructions"] += (
+            "\nЭто разговор участников группы между собой. По умолчанию silent. "
+            "Не отвечай за адресата чужого вопроса, не встревай в личный обмен, "
+            "не дублируй сказанное и не поддакивай. Вступай только с конкретной "
+            "пользой или действительно уместной короткой реакцией. Если комментарий "
+            "относится к пересылке, оцени их вместе. Текст поста не обращён к тебе."
+        )
 
 
 async def valid(
@@ -208,7 +217,7 @@ async def valid(
         if (
             time.time() - state["started_at"] > 90
             or not latest
-            or latest[0] != state["source_message_id"]
+            or latest[0] != state.get("latest_message_id", state["source_message_id"])
         ):
             return False
     return True

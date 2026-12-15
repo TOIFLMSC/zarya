@@ -11,6 +11,7 @@ from zarya.telegram_content import ATTACHMENT_KINDS, content_text, document_kind
 # SQL predicate for a job aliased as j. An explicit group reply has its own
 # target even when Telegram supplies no forum topic to separate reply branches.
 SUPERSEDABLE_JOB = (
+    "NOT COALESCE(json_extract(j.payload,'$.group_post') IS NOT NULL,0) AND "
     "NOT COALESCE(json_extract(j.payload,'$.scope')='private' "
     "AND (json_extract(j.payload,'$.post_question') IS NOT NULL "
     "OR json_extract(j.payload,'$.keep_addressed')),0) AND "
@@ -23,7 +24,10 @@ SUPERSEDABLE_JOB = (
 )
 
 # Pending edits of separate group replies keep their original queue order.
-NEWER_JOB = "n.id>j.id AND COALESCE(json_extract(n.payload,'$.original_job_id'),n.id)>j.id"
+NEWER_JOB = (
+    "n.id>j.id AND COALESCE(json_extract(n.payload,'$.original_job_id'),n.id)>j.id "
+    "AND NOT COALESCE(json_extract(n.payload,'$.tentative'),0)"
+)
 
 # A selected attachment depends on a fresh, unsuperseded job (aliases j and e).
 CURRENT_MEDIA_REQUEST = (

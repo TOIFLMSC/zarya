@@ -9,7 +9,7 @@ from typing import Any
 
 import aiosqlite
 
-from zarya import message_batches, private_forward, timings
+from zarya import group_routing, message_batches, private_forward, timings
 from zarya.avatar_logic import AVATAR_WAIT
 from zarya.avatar_logic import purge as purge_avatars
 from zarya.avatar_logic import valid as avatar_valid
@@ -125,6 +125,11 @@ async def pending_edit(
     if blocked:
         return None
     binding: dict[str, Any] = {}
+    if payload.get("tentative"):
+        binding["tentative"] = True
+    if payload.get("group_post"):
+        binding["group_post"] = payload["group_post"]
+        binding["keep_addressed"] = True
     if payload.get("no_continuation"):
         binding["no_continuation"] = True
     if payload.get("forward_relation_id") and (
@@ -177,6 +182,7 @@ class TelegramStore:
         # Also guards revocation against the sender's final check + bounded send.
         self.gate = asyncio.Lock()
         self.clock = timings.Clock()
+        self.group_routing = False
 
     async def prompts_for(
         self, version: int, conn: aiosqlite.Connection | None = None
@@ -659,11 +665,16 @@ class TelegramStore:
                     album_tail = (
                         album_leader if album_leader and album_leader[1] == "pending" else None
                     )
+                    if self.group_routing and scope == "group" and can_pair_post:
+                        await group_routing.attach(
+                            conn, bot_id, subject, access[1], event_id, message
+                        )
                     previous_question = (
                         await preceding_forward_question(
                             conn, bot_id, subject, access[1], message, now, group_address
                         )
                         if scope == "group" and can_pair_post and not album_leader
+                        and not self.group_routing
                         else None
                     )
                     if (
@@ -744,7 +755,9 @@ class TelegramStore:
                                 bot_id, subject,
                             ),
                         )
-                    elif trigger == "ambient" and not edited and not (
+                    elif trigger == "ambient" and not edited and (
+                        not self.group_routing or bool(message.get("text"))
+                    ) and not (
                         message.get("photo") or message.get("document") or message.get("audio")
                     ):
                         active = await row(
@@ -766,7 +779,8 @@ class TelegramStore:
                                 "WHERE bot_id=? AND chat_id=? AND thread_id=? AND sender_id=?",
                                 (bot_id, subject, thread_id or 0, sender_id),
                             )
-                    if not service_text:
+                    tentative = self.group_routing and trigger == "continuation" and not edited
+                    if not service_text and not tentative:
                         from zarya.task_state import observe as observe_task
                         from zarya.verbatim_quote import match as quote_request
 
@@ -782,7 +796,8 @@ class TelegramStore:
                         )
                     # Started dialogue calls are never repeated after an edit.
                     if (edited and not batch_member) or (
-                        not album_job
+                        not tentative
+                        and not album_job
                         and new_photo_job
                         and not album_leader
                         and trigger in {"private", "name", "mention", "reply", "continuation"}
@@ -850,6 +865,8 @@ class TelegramStore:
                         ),
                         "sender_id": sender_id,
                     }
+                    if tentative:
+                        payload["tentative"] = True
                     if replacement and trigger != "other_addressee":
                         payload.update(replacement[2])
                     if service_text is not None:
