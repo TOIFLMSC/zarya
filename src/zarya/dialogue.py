@@ -124,6 +124,7 @@ class DialogueEngine:
         if group_history_offset is not None:
             datetime.strptime(group_history_offset, "%z")
         self.group_history_offset = group_history_offset
+        store.group_routing = group_history_offset is not None
         self.capacity = asyncio.Semaphore(2)
         self.photos: PhotoEngine | None = None
         self.memory: MemoryEngine | None = None
@@ -182,6 +183,13 @@ class DialogueEngine:
                 return {"skip": True}
             settings_row = await row(conn, "SELECT version,document FROM settings WHERE id=1", ())
             settings = Settings.model_validate_json(settings_row[1])
+            if prior := payload.get("replaces_group_turn"):
+                if await row(
+                    conn, "SELECT 1 FROM model_calls WHERE (job_id=? OR request_job_id=?) "
+                    "AND state IN ('started','unknown')", (prior, prior),
+                ):
+                    await conn.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,))
+                    return {"skip": True}
             if payload.get("route") == private_forward.KIND:
                 return await private_forward.claim(
                     conn,
@@ -326,9 +334,19 @@ class DialogueEngine:
             assistant_proof = None
             reply_only = False
             intent = None
+            candidate = payload.get("group_post")
+            tentative = bool(payload.get("tentative"))
+            consider_pair = False
+            if (
+                candidate and trigger == "ambient" and self.adapter
+                and not payload.get("service_reply")
+            ):
+                consider_pair = bool(await behavior.prepare(
+                    conn, bot_id, chat_id, thread_id or 0, job_id, payload, message, settings, False
+                ))
             if (
                 self.group_history_offset is not None
-                and should_answer
+                and (should_answer or consider_pair)
                 and payload["scope"] == "group"
                 and not payload.get("service_reply")
                 and not forwarded(message)
@@ -358,15 +376,52 @@ class DialogueEngine:
                     ] or [{"message_id": payload["message_id"], "event_id": source[0]}]
                     return await group_history.claim(
                         conn, {"job_id": job_id, "bot_id": bot_id, "chat_id": chat_id,
-                               "access_version": access_version, "refs": refs},
+                               "access_version": access_version, "refs": refs,
+                               "route_conversation": bool(candidate or tentative),
+                               "group_post": candidate},
                         message, settings.model, settings_row[0], current_messages, parent,
                     )
                 digest_error = intent.get("error")
+                if intent.get("exchange_proof") and not await group_history.previous_current(
+                    conn, bot_id, chat_id, access_version, intent["exchange_proof"]
+                ):
+                    await conn.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,))
+                    return {"skip": True}
                 if intent.get("refs") and not await source_valid(
                     conn, bot_id, chat_id, access_version, intent["refs"]
                 ):
                     await conn.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,))
                     return {"skip": True}
+                if tentative or consider_pair:
+                    if intent.get("error") or intent.get("audience") in {"other", "unclear", None}:
+                        await conn.execute("UPDATE jobs SET state='done' WHERE id=?", (job_id,))
+                        return {"skip": True}
+                    if consider_pair or intent["audience"] != "zarya":
+                        trigger = payload["trigger"] = "ambient"
+                        should_answer = False
+                        intent["use_history"] = False
+                        intent["follow_up"] = False
+                        intent["reply_only"] = False
+                    elif not payload.get("task_observed"):
+                        payload.pop("initiative_mode", None)
+                        from zarya.task_state import observe
+
+                        await observe(
+                            conn, bot_id, chat_id, access_version, source[0], message,
+                            settings, trigger, payload["bot_username"], False,
+                        )
+                        payload["task_observed"] = True
+                if candidate and intent.get("related"):
+                    if not intent.get("forward_refs") or intent["forward_refs"][0] != candidate:
+                        await conn.execute(
+                            "UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,)
+                        )
+                        return {"skip": True}
+                    payload.update(
+                        post_rebound=True, post_source=candidate,
+                        post_members=intent["forward_refs"],
+                        forward_album_sources=intent["forward_refs"],
+                    )
                 assistant_proof = intent.get("reply_proof")
                 if assistant_proof and not await group_history.previous_current(
                     conn, bot_id, chat_id, access_version, assistant_proof
@@ -458,6 +513,10 @@ class DialogueEngine:
                     else:
                         should_answer, trigger = True, "initiative"
                         payload["initiative_mode"] = behavior_state["mode"]
+                        if candidate and intent and intent.get("related"):
+                            behavior_state["latest_message_id"] = max(
+                                ref["message_id"] for ref in intent["forward_refs"]
+                            )
             material_message = message
             reply = explicit_reply(message)
             if (
@@ -480,6 +539,13 @@ class DialogueEngine:
                 post_members=payload.get("post_members") if post_source else None,
                 expected_album_sources=album_sources,
             )
+            if candidate and post_source:
+                if material["unavailable"] or not material["messages"]:
+                    await conn.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,))
+                    return {"skip": True}
+                material["manifest"].append(
+                    {"message_id": message["message_id"], "event_id": source[0]}
+                )
             if digest or digest_error:
                 assert intent is not None
                 material = {
@@ -519,6 +585,7 @@ class DialogueEngine:
             ) and not (digest or digest_error)
             post_unreadable = (
                 should_answer
+                and trigger != "initiative"
                 and not payload.get("service_reply")
                 and (album_changed or not message_requests_permalink(message))
                 and (
@@ -772,9 +839,11 @@ class DialogueEngine:
             from zarya.participant_context import select as select_participant
             from zarya.participant_context import topic_history
 
+            focused = bool(candidate and post_source and intent and not intent.get("previous"))
             pilot_thread = (
                 (thread_id or 0)
                 if should_answer
+                and not focused
                 and trigger != "initiative"
                 and chat_id == settings.topic_context_chat_id
                 and message.get("chat", {}).get("is_forum")
@@ -783,7 +852,7 @@ class DialogueEngine:
             )
             context, participant_coverage, context_refs = (
                 ([], {}, {"humans": [], "assistants": [], "media": [], "summaries": []})
-                if post_unreadable or digest or digest_error
+                if post_unreadable or digest or digest_error or focused
                 else await select_participant(
                     conn,
                     bot_id,
@@ -800,6 +869,14 @@ class DialogueEngine:
             )
             context_refs["humans"].extend(digest_refs)
             context_refs["assistants"].extend(digest_parents)
+            if intent:
+                seen = {ref["message_id"] for ref in context_refs["humans"]}
+                context_refs["humans"].extend(
+                    ref for ref in intent.get("neighbour_refs", []) if ref["message_id"] not in seen
+                )
+                exchange = intent.get("exchange_proof")
+                if exchange and exchange not in context_refs["assistants"]:
+                    context_refs["assistants"].append(exchange)
             if assistant_proof and assistant_proof not in context_refs["assistants"]:
                 context_refs["assistants"].append(assistant_proof)
             incoming = {
@@ -861,6 +938,7 @@ class DialogueEngine:
                 should_answer
                 and trigger != "initiative"
                 and settings.memory_enabled
+                and not focused
                 and not (payload.get("service_reply") or digest)
                 and not avatar
             ):
@@ -877,7 +955,7 @@ class DialogueEngine:
             memory_context: dict[str, Any] = {}
             memory_epoch = None
             retrieval: dict[str, Any] = {}
-            if self.memory and not (digest or digest_error):
+            if self.memory and not (digest or digest_error or focused):
                 context_start = time.monotonic()
                 question = "\n".join(m["text"] for m in current_messages) or message_text(message)
                 memory_query = question
