@@ -226,3 +226,98 @@ async def test_group_router_error_is_quiet(tmp_path):
         await drain(engine)
         assert len(router.calls) == 1
         assert not await store.db.one("SELECT 1 FROM outbox WHERE state='pending'")
+
+
+@pytest.mark.parametrize("phase", ["queued", "search_started", "completed", "unknown", "legacy"])
+async def test_late_post_never_reuses_research_for_other_material(tmp_path, phase):
+    async with store_at(tmp_path) as store:
+        engine, router = await setup_group(store, batches=False)
+        router.audience = "zarya"
+        now = int(time.time())
+        await store.ingest("999", "zarya_test", [chat_message(5, "Заря, проверь", now)])
+        first = await engine.claim("999")
+        await engine.execute(first)
+        prior = first["job_id"]
+        async with store.db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO research_runs(job_id,bot_id,chat_id,scope,access_version,state,"
+                "mode,question,material,manifest,settings_version,model,reasoning,created_at) "
+                "VALUES (?,'999','-100','group',?,?, 'auto','old','old','[]',1,'gpt-6.2-sol',"
+                "'low',datetime('now'))",
+                (prior, first["access_version"], "unknown" if phase == "legacy" else phase),
+            )
+            if phase in {"unknown", "search_started"}:
+                await conn.execute(
+                    "INSERT INTO model_calls(job_id,provider,model,state,created_at,operation) "
+                    "VALUES (?,'openai','gpt-6.2-sol',?,datetime('now'),'research_initial')",
+                    (prior, "started" if phase == "search_started" else "unknown"),
+                )
+        await store.ingest("999", "zarya_test", [post(6, now)])
+        if phase == "search_started":
+            assert not await engine.claim("999")
+            async with store.db.transaction() as conn:
+                await conn.execute(
+                    "UPDATE model_calls SET state='completed' WHERE job_id=? AND state='started'",
+                    (prior,),
+                )
+        await drain(engine)
+        assert (await store.db.one("SELECT state FROM jobs WHERE id=?", (prior,))) == ("cancelled",)
+        out = await store.db.one("SELECT job_id FROM outbox WHERE state='pending'")
+        if phase in {"unknown", "legacy"}:
+            assert not out
+        else:
+            assert out and out[0] != prior
+            assert not await store.db.one("SELECT 1 FROM research_runs WHERE job_id=?", out)
+
+
+@pytest.mark.parametrize("order", ["direct_first", "implicit_first"])
+async def test_mixed_series_does_not_hide_an_explicit_request(tmp_path, order):
+    async with store_at(tmp_path) as store:
+        engine, router = await setup_group(store)
+        now = int(time.time())
+        items = ["Заря, другой вопрос", "Просто делюсь"]
+        if order == "implicit_first":
+            items.reverse()
+        await store.ingest(
+            "999", "zarya_test", [chat_message(i, t, now) for i, t in enumerate(items, 5)]
+        )
+        async with store.db.transaction() as conn:
+            await conn.execute("UPDATE text_batches SET ready_at=0")
+        await drain(engine)
+        rows = await store.db.all(
+            "SELECT json_extract(payload,'$.reply_id') FROM outbox WHERE state='pending'"
+        )
+        assert rows == [(5 if order == "direct_first" else 6,)]
+
+
+@pytest.mark.parametrize("decision", ["group", "unclear", "other"])
+async def test_late_material_can_disambiguate_a_quiet_turn(tmp_path, decision):
+    async with store_at(tmp_path) as store:
+        engine, router = await setup_group(store, batches=False)
+        now = int(time.time())
+        router.audience = decision
+        await store.ingest("999", "zarya_test", [chat_message(5, "Вот ещё пример", now)])
+        await drain(engine)
+        assert not await store.db.one("SELECT 1 FROM outbox WHERE state='pending'")
+        router.audience = "zarya"
+        await store.ingest("999", "zarya_test", [post(6, now)])
+        work = await answer(engine, None, 5)
+        assert {x["message_id"] for x in work["snapshot"]["source_manifest"]} == {5, 6}
+
+
+async def test_edit_of_comment_before_group_claim_keeps_pair(tmp_path):
+    async with store_at(tmp_path) as store:
+        engine, router = await setup_group(store)
+        now = int(time.time())
+        await store.ingest(
+            "999", "zarya_test", [chat_message(5, "Заря, привет", now), post(6, now)]
+        )
+        assert await store.db.one("SELECT 1 FROM text_batch_members WHERE message_id=5")
+        edit = chat_message(5, "Заря, другой вопрос", now)
+        await store.ingest(
+            "999", "zarya_test", [{"update_id": 7, "edited_message": edit["message"]}]
+        )
+        work = await answer(engine, None, 5)
+        body = json.loads(work["request"]["input"])
+        assert "другой вопрос" in body["current_message"]["text"]
+        assert body["selected_material"]["messages"][0]["message_id"] == 6

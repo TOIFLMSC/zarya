@@ -403,6 +403,7 @@ class DialogueEngine:
                         intent["follow_up"] = False
                         intent["reply_only"] = False
                     elif not payload.get("task_observed"):
+                        payload.pop("initiative_mode", None)
                         from zarya.task_state import observe
 
                         await observe(

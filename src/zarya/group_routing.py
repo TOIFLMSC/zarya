@@ -101,23 +101,35 @@ async def attach(
             (source, json.dumps(data), created, grant),
         )
         jid = inserted.lastrowid
-    elif await one(conn, "SELECT 1 FROM dialogue_runs WHERE job_id=?", (jid,)):
-        # The old snapshot is immutable. Never replay paid work of uncertain outcome,
-        # a partially sent reply or an unselected initiative.
-        if await one(
-            conn, "SELECT 1 FROM outbox WHERE job_id=? AND state!='pending'", (jid,)
-        ) or await one(
-            conn, "SELECT 1 FROM dialogue_runs WHERE job_id=? AND state='skipped'", (jid,)
+    elif await one(
+        conn,
+        "SELECT 1 FROM dialogue_runs WHERE job_id=? UNION ALL "
+        "SELECT 1 FROM research_runs WHERE job_id=?",
+        (jid, jid),
+    ):
+        # Both dialogue and research are unique per job. Retire the old composition
+        # without reusing its search or sending a second reply after delivery.
+        if await one(conn, "SELECT 1 FROM outbox WHERE job_id=? AND state!='pending'", (jid,)) or (
+            not data.get("tentative")
+            and await one(
+                conn, "SELECT 1 FROM dialogue_runs WHERE job_id=? AND state='skipped'", (jid,)
+            )
         ):
             return
         await conn.execute(
             "UPDATE jobs SET state='cancelled',kind='superseded_group_turn' WHERE id=?", (jid,)
         )
         await conn.execute("UPDATE outbox SET state='cancelled' WHERE job_id=?", (jid,))
+        await conn.execute(
+            "UPDATE research_runs SET state='cancelled',error_code='source_changed' "
+            "WHERE job_id=? AND state IN ('queued','fetching','search_started')",
+            (jid,),
+        )
         if await one(
             conn,
-            "SELECT 1 FROM model_calls WHERE (job_id=? OR request_job_id=?) AND state='unknown'",
-            (jid, jid),
+            "SELECT 1 FROM model_calls WHERE (job_id=? OR request_job_id=?) AND state='unknown' "
+            "UNION ALL SELECT 1 FROM research_runs WHERE job_id=? AND state='unknown'",
+            (jid, jid, jid),
         ):
             return
         data["original_job_id"] = jid
@@ -129,19 +141,27 @@ async def attach(
             (source, json.dumps(data), created, grant),
         )
         jid = inserted.lastrowid
-    elif state not in {"pending", "running"}:
+    elif state not in {"pending", "running"} and not (state == "done" and data.get("tentative")):
         return
     if await one(
-        conn, "SELECT 1 FROM model_calls WHERE (job_id=? OR request_job_id=?) AND state='unknown'",
+        conn,
+        "SELECT 1 FROM model_calls WHERE (job_id=? OR request_job_id=?) AND state='unknown'",
         (jid, jid),
     ):
         return
     data.pop("group_history_intent", None)
+    if data.get("tentative"):
+        data["trigger"] = "continuation"
     data.pop("post_wait_until", None)
     data["group_post"] = {"message_id": post["message_id"], "event_id": event}
     data["keep_addressed"] = True
-    await conn.execute("UPDATE jobs SET payload=? WHERE id=?", (json.dumps(data), jid))
-    await conn.execute("UPDATE text_batches SET sealed=1,ready_at=0 WHERE job_id=?", (jid,))
+    await conn.execute(
+        "UPDATE jobs SET payload=?,state=CASE WHEN state='done' THEN 'pending' ELSE state END "
+        "WHERE id=?",
+        (json.dumps(data), jid),
+    )
+    # Stop collecting neighbours now. freeze() locks revisions only on first claim.
+    await conn.execute("UPDATE text_batches SET ready_at=0 WHERE job_id=?", (jid,))
 
 
 async def neighbours(
