@@ -21,7 +21,10 @@ def git(*args: str) -> bytes:
 async def open_candidate(path: Path) -> None:
     db = Database(path)
     await db.open()
-    await db.close()
+    try:
+        await db.activate()
+    finally:
+        await db.close()
 
 
 def check(base: str, path: Path) -> None:

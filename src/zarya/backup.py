@@ -13,6 +13,7 @@ from typing import Any
 
 from filelock import FileLock
 
+from zarya.database import GROUP_ACTIVATION
 from zarya.prompts import PromptBundle
 
 MARKER = "restore-quarantine.json"
@@ -68,7 +69,13 @@ def check_db(db: sqlite3.Connection) -> set[str]:
     installed = {
         p.name for p in files("zarya").joinpath("migrations").iterdir() if p.name.endswith(".sql")
     }
-    if {r[0] for r in db.execute("SELECT version FROM schema_migrations")} != installed:
+    applied = {r[0] for r in db.execute("SELECT version FROM schema_migrations")}
+    # The release adapter validates the offline candidate before application startup.
+    # Only the data-only 034 may be pending, with its explicit marker from 035.
+    if applied not in (installed, installed - {GROUP_ACTIVATION}):
+        raise ValueError("Версия схемы отличается от установленного приложения")
+    expected = [] if GROUP_ACTIVATION in applied else [(GROUP_ACTIVATION,)]
+    if db.execute("SELECT version FROM pending_activation").fetchall() != expected:
         raise ValueError("Версия схемы отличается от установленного приложения")
     return assets(db)
 

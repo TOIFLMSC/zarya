@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from zarya import backup
+from zarya.database import Database
 
 
 @pytest.fixture
@@ -83,6 +84,94 @@ def test_preservation_rejects_dropped_empty_column(modules, tmp_path):
             db.execute(f"CREATE TABLE memory ({columns})")
     with pytest.raises(ValueError, match="removed existing columns"):
         adapter.preserved(*paths)
+
+
+def initiative_snapshot(path, applied=False):
+    """Build the actual pre-rollout schema with a saved group preference."""
+    from zarya.models import Settings
+
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE schema_migrations(version TEXT PRIMARY KEY)")
+        migrations = Path(__file__).parents[1] / "src/zarya/migrations"
+        for migration in sorted(migrations.glob("*.sql")):
+            if migration.name[:3] > ("034" if applied else "033"):
+                break
+            db.executescript(migration.read_text(encoding="utf-8"))
+            db.execute("INSERT INTO schema_migrations VALUES (?)", (migration.name,))
+        document = (Settings().model_dump_json(),)
+        db.execute("INSERT INTO settings VALUES (1,1,?,'now')", document)
+        db.execute("INSERT INTO settings_versions VALUES (1,?,'now')", document)
+        for chat, state, member in [
+            ("-1", "approved", "member"),
+            ("-2", "approved", "left"),
+            ("-3", "revoked", "member"),
+        ]:
+            db.execute(
+                "INSERT INTO telegram_access(bot_id,scope,subject_id,title,state,updated_at,"
+                "member_state) VALUES ('999','group',?,'Test',?,'now',?)", (chat, state, member)
+            )
+            db.execute("INSERT INTO group_behavior VALUES ('999',?,'shadow',7,3)", (chat,))
+
+
+@pytest.mark.parametrize("applied", [False, True])
+def test_group_rollout_preserves_snapshot_until_app_start(modules, tmp_path, applied):
+    from test_app import running
+
+    _, _, adapter = modules
+    snapshot = tmp_path / "source"
+    snapshot.mkdir()
+    source = snapshot / "zarya.sqlite3"
+    target = tmp_path / "zarya.sqlite3"
+    initiative_snapshot(source, applied)
+    adapter.prepare(snapshot, target, snapshot)
+    adapter.preserved(source, target)
+    query = "SELECT mode,chance_percent,version FROM group_behavior ORDER BY chat_id"
+
+    async def launch():
+        async with running(tmp_path) as (app, _):
+            db = app.state.db
+            expected = [("shadow", 7, 3)] * 3
+            if not applied:
+                expected[0] = ("live", 7, 4)
+            assert await db.all(query) == expected
+            async with db.transaction() as conn:
+                await conn.execute("UPDATE group_behavior SET mode='off' WHERE chat_id='-1'")
+        async with running(tmp_path) as (app, _):
+            assert (await app.state.db.all(query))[0][0] == "off"
+
+    asyncio.run(launch())
+    with closing(backup.connect(target)) as db:
+        backup.check_db(db)
+
+
+def test_failed_activation_is_atomic_and_missing_marker_is_not_a_migration(modules, tmp_path):
+    _, _, adapter = modules
+    source = tmp_path / "zarya.sqlite3"
+    initiative_snapshot(source)
+    target = tmp_path / "candidate.sqlite3"
+    adapter.prepare(tmp_path, target, tmp_path)
+    with closing(sqlite3.connect(target)) as db, db:
+        db.execute("CREATE TRIGGER fail BEFORE DELETE ON pending_activation "
+                   "BEGIN SELECT RAISE(ABORT,'test rollback'); END")
+
+    async def attempt():
+        candidate = Database(target)
+        await candidate.open()
+        try:
+            with pytest.raises(sqlite3.IntegrityError, match="test rollback"):
+                await candidate.activate()
+        finally:
+            await candidate.close()
+
+    asyncio.run(attempt())
+    with closing(sqlite3.connect(target)) as db, db:
+        assert db.execute("SELECT DISTINCT mode FROM group_behavior").fetchall() == [("shadow",)]
+        assert db.execute("SELECT count(*) FROM pending_activation").fetchone() == (1,)
+        backup.check_db(db)
+        db.execute("DROP TRIGGER fail")
+        db.execute("DELETE FROM pending_activation")
+        with pytest.raises(ValueError, match="Версия схемы"):
+            backup.check_db(db)
 
 
 def test_busy_model_call_defers_cutover(modules, tmp_path, monkeypatch):

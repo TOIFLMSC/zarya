@@ -12,6 +12,8 @@ from zarya.configuration import effects, prompts_at, record
 from zarya.models import Settings, SettingsSnapshot
 from zarya.prompts import DEFAULT_PROMPTS, PromptBundle
 
+GROUP_ACTIVATION = "034_group_initiative.sql"
+
 
 class ConflictError(Exception):
     pass
@@ -36,7 +38,9 @@ class Database:
                 "CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY)"
             )
             for migration in sorted(files("zarya").joinpath("migrations").iterdir(), key=str):
-                if not migration.name.endswith(".sql"):
+                # Offline promotion must preserve every existing row. Migration 035
+                # records whether the application still needs to run the data-only 034.
+                if not migration.name.endswith(".sql") or migration.name == GROUP_ACTIVATION:
                     continue
                 async with self.writer.execute(
                     "SELECT 1 FROM schema_migrations WHERE version=?", (migration.name,)
@@ -69,6 +73,28 @@ class Database:
             finally:
                 await self.writer.close()
             raise
+
+    async def activate(self) -> None:
+        """Apply the owner-approved group policy once, before accepting traffic."""
+        async with self.transaction() as conn:
+            pending = [
+                row[0]
+                for row in await conn.execute_fetchall("SELECT version FROM pending_activation")
+            ]
+            async with conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE version=?", (GROUP_ACTIVATION,)
+            ) as cursor:
+                applied = await cursor.fetchone()
+            if applied and not pending:
+                return
+            if applied or pending != [GROUP_ACTIVATION]:
+                raise ValueError("Некорректное состояние активации инициативы")
+            migration = files("zarya").joinpath("migrations").joinpath(GROUP_ACTIVATION)
+            await conn.execute(migration.read_text(encoding="utf-8"))
+            await conn.execute("INSERT INTO schema_migrations VALUES (?)", (GROUP_ACTIVATION,))
+            await conn.execute(
+                "DELETE FROM pending_activation WHERE version=?", (GROUP_ACTIVATION,)
+            )
 
     async def close(self) -> None:
         try:

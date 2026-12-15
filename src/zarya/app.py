@@ -268,8 +268,9 @@ def create_app(
         lock = FileLock(config.data_dir / "instance.lock", timeout=0)
         with lock:
             await db.open()
-            await vpn_copy.recover()
             try:
+                await db.activate()
+                await vpn_copy.recover()
                 await db.initialize_configuration(prompts)
                 if await db.admin_hash() is None:
                     setup_secret = bootstrap_token(setup_path)
