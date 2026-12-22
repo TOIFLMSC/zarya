@@ -29,7 +29,7 @@ credentials, and user data. State when network access prevents verification.
 
 [roles.oracle]
 callsign = "ИСКРА"
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 trigger = "Resolve a consequential architecture tradeoff or diagnose a difficult failure."
 instructions = """
@@ -40,7 +40,7 @@ give the smallest workable approach, its tradeoff, and a way to verify it.
 
 [roles.reviewer]
 callsign = "КОНТУР"
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 trigger = "Independently review a substantial change against its acceptance criteria."
 instructions = """

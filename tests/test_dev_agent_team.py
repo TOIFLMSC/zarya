@@ -67,6 +67,12 @@ def test_install_reinstall_preserves_project_configuration(tmp_path, profile):
     assert ".codex/agents/dev-team-primary.toml" not in files
     reviewer = project / ".codex/agents/dev-team-reviewer.toml"
     assert tomllib.loads(reviewer.read_text("utf-8"))["sandbox_mode"] == "read-only"
+    assert b"fork_turns='none'" in files["AGENTS.md"]
+    assert b"explicitly set the listed model and reasoning effort" in files["AGENTS.md"]
+    for role in ("oracle", "reviewer"):
+        agent = tomllib.loads(files[f".codex/agents/dev-team-{role}.toml"].decode())
+        assert (agent["model"], agent["model_reasoning_effort"]) == ("gpt-6.3-astra", "high")
+        assert f"dev_team_{role}`, `gpt-6.3-astra`, `high`".encode() in files["AGENTS.md"]
 
     settings = project / ".codex/dev-team.toml"
     extra = '\n[roles.reviewer]\nmodel_reasoning_effort = "medium"\ncallsign = "Ревьюер"\n'
@@ -84,6 +90,7 @@ def test_install_reinstall_preserves_project_configuration(tmp_path, profile):
     assert agents.read_bytes().count(b"<!-- dev-agent-team:begin -->") == 1
     assert (b"dev_team_designer" in agents.read_bytes()) == (profile == "ui")
     assert tomllib.loads(reviewer.read_text("utf-8"))["model_reasoning_effort"] == "medium"
+    assert b"dev_team_reviewer`, `gpt-6.3-astra`, `medium`" in agents.read_bytes()
     settled = snapshot(project)
     assert run(project, "--apply").returncode == 0
     assert run(project, "--check").returncode == 0

@@ -6,7 +6,7 @@ model_reasoning_effort = "high"
 
 # ИСКРА — architecture and diagnosis
 [oracle]
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 
 # МАЯК — documentation and external APIs
@@ -21,7 +21,7 @@ model_reasoning_effort = "medium"
 
 # КОНТУР — independent code review
 [reviewer]
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 
 # РУБИН — interaction design and visual review

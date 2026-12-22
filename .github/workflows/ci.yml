@@ -56,9 +56,10 @@ jobs:
           fi
           ffmpeg -version
           ffprobe -version
-      - name: Check publication, Python and frontend
+      - name: Check publication, documentation, Python and frontend
         run: |
           uv run --no-sync python scripts/check-publication.py
+          uv run --no-sync python scripts/check-docs.py
           uv run --no-sync ruff check src tests scripts deploy
           sh -n deploy/install.sh
           uv run --no-sync mypy

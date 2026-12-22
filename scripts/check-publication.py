@@ -16,6 +16,8 @@ ROOT_FILES = {
     "pyproject.toml",
     "uv.lock",
     "start.ps1",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    "scripts/check-docs.py",
     ".github/workflows/ci.yml",
     ".github/workflows/pull-cd-template.yml",
     "config/codex-agent-models.toml",
