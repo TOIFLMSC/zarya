@@ -203,28 +203,28 @@ async def test_album_evidence_requires_entire_selected_album(tmp_path, limit):
 async def test_digest_limits_new_work_across_claims_and_honors_edits(tmp_path):
     async with store_at(tmp_path) as store:
         await ready(store)
-        dialogue, _ = engines(store, tmp_path, 6)
+        dialogue, _ = engines(store, tmp_path, 11)
         await store.ingest(
             "999",
             "zarya_test",
             [
-                *[attachment(i, "voice") for i in range(2, 7)],
-                attachment(7, "document"),
-                chat_message(8, "Заря, что обсуждали?", int(time.time())),
+                *[attachment(i, "voice") for i in range(2, 12)],
+                attachment(12, "document"),
+                chat_message(13, "Заря, что обсуждали?", int(time.time())),
             ],
         )
         await start_digest(store, dialogue)
         await analyze(dialogue.photos, DocumentPhotoTransport())
-        for _ in range(2):
+        for _ in range(9):
             await process(dialogue.media)
-        work = await answer_group(store, dialogue, None, 8)
+        work = await answer_group(store, dialogue, None, 13)
         messages = json.loads(work["request"]["input"])["messages"]
-        assert [m["message_id"] for m in messages if "media" in m] == [5, 6, 7]
-        assert await store.db.one("SELECT count(*) FROM media_runs") == (2,)
+        assert [m["message_id"] for m in messages if "media" in m] == list(range(3, 13))
+        assert await store.db.one("SELECT count(*) FROM media_runs") == (9,)
         assert await store.db.one("SELECT request_job_id FROM photo_batches") == (work["job_id"],)
-        edited = chat_message(7, "Новое сообщение.", int(time.time()), sender=51)
+        edited = chat_message(12, "Новое сообщение.", int(time.time()), sender=51)
         await store.ingest(
-            "999", "zarya_test", [{"update_id": 9, "edited_message": edited["message"]}]
+            "999", "zarya_test", [{"update_id": 14, "edited_message": edited["message"]}]
         )
         assert await store.claim_delivery("999") is None
 
@@ -257,16 +257,40 @@ async def test_new_digest_can_analyze_file_cancelled_before_payment(tmp_path):
         assert len(work["snapshot"]["photo_refs"]) == 1
 
 
-async def test_full_digest_budget_does_not_start_older_paid_work(tmp_path):
+async def test_ten_new_videos_fit_one_digest_and_the_eleventh_is_not_queued(tmp_path):
     async with store_at(tmp_path) as store:
         await ready(store)
-        dialogue, _ = engines(store, tmp_path, 12)
+        dialogue, _ = engines(store, tmp_path, 11)
         await store.ingest(
             "999",
             "zarya_test",
             [
-                *[attachment(i, "voice") for i in range(2, 14)],
-                chat_message(14, "Заря, о чём говорили?", int(time.time())),
+                *[attachment(i, "video") for i in range(2, 13)],
+                chat_message(13, "Заря, о чём говорили?", int(time.time())),
+            ],
+        )
+        await start_digest(store, dialogue)
+        assert await store.db.all(
+            "SELECT message_id FROM media_runs WHERE state='queued' ORDER BY message_id"
+        ) == [(i,) for i in range(3, 13)]
+        for _ in range(10):
+            await process(dialogue.media)
+        work = await answer_group(store, dialogue, None, 13)
+        assert len(work["snapshot"]["media_refs"]) == 10
+        assert len(dialogue.media.speech.calls) == 10
+        assert await dialogue.media.claim("999") is None
+
+
+async def test_full_digest_budget_does_not_start_older_paid_work(tmp_path):
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        dialogue, _ = engines(store, tmp_path, 23)
+        await store.ingest(
+            "999",
+            "zarya_test",
+            [
+                *[attachment(i, "voice") for i in range(2, 25)],
+                chat_message(25, "Заря, о чём говорили?", int(time.time())),
             ],
         )
         async with store.db.transaction() as conn:
@@ -275,10 +299,10 @@ async def test_full_digest_budget_does_not_start_older_paid_work(tmp_path):
                 "kind,file_id,state,processing_version,asr_model,model,settings_version,limits,"
                 "created_at,transcript) SELECT bot_id,chat_id,'group',access_version,message_id,"
                 "event_id,'voice','voice','completed','fixture','asr','vision',1,'{}','now',? "
-                "FROM participant_messages WHERE message_id BETWEEN 5 AND 13",
+                "FROM participant_messages WHERE message_id BETWEEN 5 AND 24",
                 ("а" * 3982,),
             )
-        work = await answer_group(store, dialogue, None, 14)
-        assert len(work["snapshot"]["media_refs"]) == 9
-        assert await store.db.one("SELECT count(*) FROM media_runs") == (9,)
+        work = await answer_group(store, dialogue, None, 25)
+        assert len(work["snapshot"]["media_refs"]) == 20
+        assert await store.db.one("SELECT count(*) FROM media_runs") == (20,)
         assert await dialogue.media.claim("999") is None

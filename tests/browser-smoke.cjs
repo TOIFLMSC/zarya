@@ -577,7 +577,8 @@ async function openSettingsSection(page, title) {
   await context.request.get(`${origin}/fixture-media`);
   const mediaLimits = page.getByText("Модели и ограничения обработки", { exact: true });
   await mediaLimits.click();
-  await page.getByText(/платно разобрать до 3 новых вложений/).waitFor();
+  await page.getByText(/до 3 вложений на обычный запрос/).waitFor();
+  await page.getByText(/платно разобрать до 10 новых вложений/).waitFor();
   await mediaLimits.click();
   for (let attempt = 0; attempt < 80; attempt++) {
     const response = await context.request.get(

@@ -10,7 +10,15 @@ from typing import Any, Protocol
 from pydantic import ValidationError
 
 from zarya.media_analysis import VideoObservation
-from zarya.media_logic import current_dependency, current_job, purge, purge_analysis, valid
+from zarya.media_logic import (
+    DIGEST_MEDIA_LIMIT,
+    MEDIA_REQUEST_LIMIT,
+    current_dependency,
+    current_job,
+    purge,
+    purge_analysis,
+    valid,
+)
 from zarya.media_processing import AUDIO_KINDS, MAX_MEDIA_BYTES, MediaProcessor
 from zarya.memory_logic import admit as admit_memory
 from zarya.models import Settings
@@ -59,9 +67,12 @@ class MediaEngine:
         targets: list[int],
         settings: Settings,
         version: int,
+        *,
+        digest: bool = False,
     ) -> bool:
         if not settings.media_enabled:
             return False
+        limit = DIGEST_MEDIA_LIMIT if digest else MEDIA_REQUEST_LIMIT
         waiting = False
         for message_id in list(dict.fromkeys(targets))[:10]:
             source = await accepted(conn, bot, chat, grant, message_id)
@@ -81,7 +92,7 @@ class MediaEngine:
                 (bot, chat, grant, event, VERSION),
             )
             if not existing:
-                # Up to three media files per addressed request; the rest are explicit omissions.
+                # Digest admission has already reserved space for any new photos.
                 count = await row(
                     conn,
                     "SELECT COUNT(*) FROM media_dependencies md JOIN media_runs mr "
@@ -97,7 +108,7 @@ class MediaEngine:
                 }
                 error = (
                     "request_media_limit"
-                    if count[0] >= 3
+                    if count[0] >= limit
                     else "file_size"
                     if attachment.get("file_size", 0) > MAX_MEDIA_BYTES
                     else "duration_limit"
@@ -151,7 +162,7 @@ class MediaEngine:
                 )
                 if (
                     retry[0] in {"request_media_limit", "stale_request"}
-                    and count[0] < 3
+                    and count[0] < limit
                     and not paid
                 ):
                     await conn.execute(
@@ -743,7 +754,7 @@ class MediaEngine:
                 "video": settings.video_max_seconds,
                 "frames": settings.video_max_frames,
                 "bytes": MAX_MEDIA_BYTES,
-                "items": 3,
+                "items": MEDIA_REQUEST_LIMIT,
             },
         }
 

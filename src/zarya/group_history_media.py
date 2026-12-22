@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 
+from zarya.media_logic import DIGEST_MEDIA_LIMIT
 from zarya.media_logic import valid as media_valid
 from zarya.models import Settings
 from zarya.photo_logic import SOURCE_ALREADY_ADMITTED
@@ -16,12 +17,11 @@ if TYPE_CHECKING:
     from zarya.photos import PhotoEngine
 
 
-MAX_NEW = 3
-BUDGET = 36_000
 # Reserve space before paying. Size includes JSON escaping and field names.
 MAX_VOICE = 4_100
 MAX_IMAGE = 3_900
 MAX_VIDEO = MAX_VOICE + MAX_IMAGE
+BUDGET = DIGEST_MEDIA_LIMIT * MAX_VIDEO
 
 
 async def collect(
@@ -87,7 +87,7 @@ async def collect(
         if remaining <= 0:
             break
         mid = entry["message_id"]
-        can_start = admit and len(new_media) + len(new_photos) < MAX_NEW
+        can_start = admit and len(new_media) + len(new_photos) < DIGEST_MEDIA_LIMIT
         evidence: dict[str, Any] = {}
         if entry["attachment"] == "photo":
             reservation = MAX_IMAGE
@@ -179,6 +179,7 @@ async def collect(
             new_media,
             settings,
             version,
+            digest=True,
         )
     )
     if photos and new_photos:

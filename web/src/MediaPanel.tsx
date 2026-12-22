@@ -204,7 +204,7 @@ export function MediaPanel({ onUnauthorized }: { onUnauthorized: () => void }) {
               <p>
                 Голосовые и аудио до {duration(list.limits.voice)}, видео до{" "}
                 {duration(list.limits.video)} · до {list.limits.frames} кадров ·
-                20 МиБ · до {list.limits.items} вложений на запрос.
+                20 МиБ · до {list.limits.items} вложений на обычный запрос.
               </p>
               <p>
                 Обычные фото пополняют контекст автоматически. Файлы, речь и
@@ -212,8 +212,8 @@ export function MediaPanel({ onUnauthorized }: { onUnauthorized: () => void }) {
                 повторный платный анализ.
               </p>
               <p>
-                Сводка группового чата учитывает готовые разборы. Если их нет,
-                Заря может платно разобрать до {list.limits.items} новых вложений
+                Сводка группового чата учитывает готовые разборы. Дополнительно
+                Заря может платно разобрать до {list.limits.digest_items} новых вложений
                 из выбранных сообщений, начиная с последних.
               </p>
             </details>
