@@ -37,3 +37,15 @@ def test_coverage_detects_new_unindexed_files_and_empty_index(tmp_path, monkeypa
     assert docs.main() == 0
     files.clear()
     assert docs.main() == 1
+
+
+def test_root_directory_and_inline_code_are_not_broken_links(tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/a.md").write_text(
+        "[root](../) `[example](missing.md)` ``[more](missing.md)``\n"
+        "`sample` [real](missing.md)\n",
+        encoding="utf-8",
+    )
+    assert docs.check_links(tmp_path, "docs/a.md", {"docs/a.md", "README.md"}) == [
+        "docs/a.md:2: relative link has no tracked target"
+    ]

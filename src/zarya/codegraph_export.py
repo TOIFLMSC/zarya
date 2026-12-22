@@ -18,7 +18,10 @@ MAX_OWNED = MAX_FILES + 2
 
 def name_for(path: str) -> str:
     # Readable labels in Obsidian's graph, with a hash to disambiguate equal basenames.
-    return "Модули/" + Path(path).name[:96] + "-" + fs.digest(path.encode())[:24] + ".md"
+    label = Path(path).name
+    if label.startswith("."):
+        label = "file" + label
+    return "Модули/" + label[:96] + "-" + fs.digest(path.encode())[:24] + ".md"
 
 
 def notes(doc: dict[str, Any]) -> dict[str, bytes]:

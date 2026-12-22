@@ -516,3 +516,14 @@ def test_bulk_note_rename_recovers_after_partial_write_and_second_interruption(
     assert marker["phase"] == "ready" and not marker["previous"]
     assert (output / name_for("src/zarya/module_1.py")).exists()
     assert not (output / legacy("src/zarya/module_1.py")).exists()
+
+
+def test_dotfiles_export_as_visible_notes_with_original_labels(tmp_path):
+    root = repository(tmp_path)
+    for path in (".gitignore", ".python-version"):
+        put(root, path, "sample\n")
+    notes = exporter.notes(cg.snapshot(root))
+    for path in (".gitignore", ".python-version"):
+        target = name_for(path)
+        assert target in notes and not target.startswith("Модули/.")
+        assert f"[[{target[:-3]}|{path}]]" in notes["Начало.md"].decode()

@@ -10,6 +10,7 @@ from zarya.codegraph import source_paths
 
 LINK = re.compile(r"\]\(\s*(?:<([^>]+)>|([^\s)]+))")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
 OUTSIDE_GRAPH = {
     ".env.example",
     "src/zarya/prompts.example.json",
@@ -30,12 +31,14 @@ def check_links(root: Path, path: str, public: set[str]) -> list[str]:
             if marker and marker[1].startswith(fence) and not marker[2].strip():
                 fence = ""
             continue
-        for match in LINK.finditer(line):
+        for match in LINK.finditer(INLINE_CODE.sub("", line)):
             destination = match[1] or match[2]
             link = urlsplit(destination)
             if link.scheme or link.netloc or not link.path:
                 continue
             target = posixpath.normpath(posixpath.join(posixpath.dirname(path), unquote(link.path)))
+            if target == ".":
+                continue
             if target not in public and not any(p.startswith(target + "/") for p in public):
                 errors.append(f"{path}:{line_no}: relative link has no tracked target")
     return errors
