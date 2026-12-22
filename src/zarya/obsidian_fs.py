@@ -105,12 +105,18 @@ def win_close(handle: int) -> None:
 
 
 @contextmanager
-def opened(path: Path, *, create: bool = False, write: bool = False) -> Iterator[BinaryIO]:
+def opened(
+    path: Path, *, create: bool = False, write: bool = False, share_read: bool = False
+) -> Iterator[BinaryIO]:
     if sys.platform == "win32":
         import msvcrt
 
         handle = win_open(
-            path, 0x80000000 | (0x40000000 if write else 0), 1 if create else 3, 0x00200000
+            path,
+            0x80000000 | (0x40000000 if write else 0),
+            1 if create else 3,
+            0x00200000,
+            share=1 if share_read and not write else 0,
         )
         fd = msvcrt.open_osfhandle(handle, os.O_BINARY | (os.O_RDWR if write else os.O_RDONLY))
     else:
@@ -125,10 +131,10 @@ def opened(path: Path, *, create: bool = False, write: bool = False) -> Iterator
         yield stream
 
 
-def read(root: Path, name: str, *, limit: int = MAX_FILE) -> bytes | None:
+def read(root: Path, name: str, *, limit: int = MAX_FILE, share_read: bool = False) -> bytes | None:
     try:
         with parents(root, name) as path:
-            with opened(path) as f:
+            with opened(path, share_read=share_read) as f:
                 data = f.read(limit + 1)
                 if len(data) > limit:
                     raise ValueError("Заметка превышает лимит 128 КБ")

@@ -17,17 +17,79 @@ from zarya.codegraph_extract import extract, file_id
 
 SCHEMA = 1
 EXTRACTOR = 1
-DOCS = {
-    "setup.md",
-    "configuration.md",
-    "architecture.md",
-    "privacy.md",
-    "operations.md",
-    "codegraph.md",
-    "memory-retrieval.md",
-    "task-state.md",
+POLICY = "structure-public-code-v2"
+EXACT_FILES = {
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    ".github/workflows/ci.yml",
+    ".github/workflows/pull-cd-template.yml",
+    ".gitignore",
+    ".python-version",
+    "README.md",
+    "config/codex-agent-models.toml",
+    "deploy/50-zarya-cd.rules",
+    "deploy/80-pull-cd.conf",
+    "deploy/check-systemd.sh",
+    "deploy/deployer.py",
+    "deploy/disk_backup.py",
+    "deploy/install.sh",
+    "deploy/pull_release.py",
+    "deploy/rehearse.py",
+    "deploy/restore_disk.py",
+    "deploy/sqlite_release.py",
+    "deploy/zarya-backup.service",
+    "deploy/zarya-backup.timer",
+    "deploy/zarya-cd.service",
+    "deploy/zarya-cd.timer",
+    "docs/architecture.md",
+    "docs/codegraph.md",
+    "docs/configuration.md",
+    "docs/disk-backup.md",
+    "docs/memory-retrieval.md",
+    "docs/operations.md",
+    "docs/privacy.md",
+    "docs/pull-deployment.md",
+    "docs/setup.md",
+    "docs/task-state.md",
+    "src/zarya/e5_license.txt",
+    "pyproject.toml",
+    "scripts/check-docs.py",
+    "scripts/check-publication.py",
+    "scripts/check-upgrade.py",
+    "scripts/setup-media.ps1",
+    "scripts/sync-agent-models.py",
+    "start.ps1",
+    "templates/dev-agent-team/README.md",
+    "templates/dev-agent-team/VERSION",
+    "templates/dev-agent-team/install-skill.py",
+    "templates/dev-agent-team/install.py",
+    "templates/dev-agent-team/skill/dev-team-onboarding/SKILL.md",
+    "templates/dev-agent-team/team.toml",
+    "templates/pull-cd/README.md",
+    "templates/pull-cd/VERSION",
+    "templates/pull-cd/backup.py",
+    "templates/pull-cd/bundle.py",
+    "templates/pull-cd/controller.py",
+    "templates/pull-cd/demo/adapter.py",
+    "templates/pull-cd/demo/app.py",
+    "templates/pull-cd/install-skill.py",
+    "templates/pull-cd/install.py",
+    "templates/pull-cd/project.example.json",
+    "templates/pull-cd/pull_release.py",
+    "templates/pull-cd/scaffold.py",
+    "templates/pull-cd/skill/pull-cd-onboarding/SKILL.md",
+    "templates/pull-cd/tests/feed.py",
+    "templates/pull-cd/tests/systemd_drill.py",
+    "templates/pull-cd/workflow.yml",
+    "uv.lock",
+    "web/index.html",
+    "web/package.json",
+    "web/pnpm-lock.yaml",
+    "web/pnpm-workspace.yaml",
+    "web/tsconfig.json",
+    "web/vite.config.ts",
 }
-ROOTS = ("src/zarya", "tests", "web/src", "scripts")
+ROOTS = ("src/zarya", "tests", "web/src")
+EXCLUDED_PARTS = {"__pycache__", "node_modules", "data", "backups", "restore-checks", "logs"}
 MAX_FILE = 1_048_576
 MAX_TOTAL = 16_777_216
 MAX_FILES = 512
@@ -44,19 +106,13 @@ def canonical(value: Any) -> bytes:
 
 
 def allowed(path: str) -> bool:
+    if path in EXACT_FILES:
+        return True
     parts = path.split("/")
-    if any(
-        p.startswith(".")
-        or p in {"..", "__pycache__", "node_modules", "data", "backups", "restore-checks", "logs"}
-        for p in parts
-    ):
+    if any(p.startswith(".") or p in EXCLUDED_PARTS for p in parts):
         return False
     if any(not re.fullmatch(r"[\w.-]+", p) for p in parts):
         return False
-    if path == "README.md":
-        return True
-    if len(parts) == 2 and parts[0] == "docs":
-        return parts[1] in DOCS
     if path.startswith("src/zarya/"):
         return (
             path.endswith(".py")
@@ -67,25 +123,20 @@ def allowed(path: str) -> bool:
         return path.endswith((".py", ".cjs"))
     if path.startswith("web/src/"):
         return path.endswith((".ts", ".tsx", ".css", ".js"))
-    return path == "scripts/check-publication.py"
+    return False
 
 
 def walk(root: Path, relative: str) -> Iterator[str]:
     directory = root / relative
-    if not directory.exists():
-        return
     fs.no_link(directory)
     with os.scandir(directory) as entries:
         for entry in sorted(entries, key=lambda v: v.name):
-            if entry.name.startswith(".") or entry.name in {
-                "__pycache__",
-                "node_modules",
-                "assets",
-                "data",
-                "backups",
-                "restore-checks",
-                "logs",
-            }:
+            if (
+                entry.name.startswith(".")
+                or entry.name in EXCLUDED_PARTS
+                or (relative == "src/zarya" and entry.name == "e5_assets")
+                or (entry.name == "assets" and relative != "web/src")
+            ):
                 continue
             path = relative + "/" + entry.name
             fs.no_link(Path(entry.path))
@@ -95,15 +146,33 @@ def walk(root: Path, relative: str) -> Iterator[str]:
                 yield path
 
 
-def sources(root: Path) -> tuple[dict[str, bytes], dict[str, str], list[dict[str, str]]]:
-    """Enumerate only named code roots. Closed folders are not traversed or opened."""
+def source_exists(root: Path, relative: str) -> bool:
+    # lstat each component so a dangling link is rejected rather than treated as missing.
+    path = root
+    for part in relative.split("/"):
+        path /= part
+        try:
+            fs.no_link(path)
+        except FileNotFoundError:
+            return False
+    return True
+
+
+def source_paths(root: Path) -> set[str]:
+    """Enumerate only named code roots and files, without reading their content."""
     try:
         for parent in (root, *root.parents):
             fs.no_link(parent)
-        names = sorted(
-            set(p for prefix in ROOTS for p in walk(root, prefix))
-            | {p for p in ("README.md", *("docs/" + name for name in DOCS)) if (root / p).exists()}
-        )
+        return {name for name in EXACT_FILES if source_exists(root, name)} | {
+            name for prefix in ROOTS if source_exists(root, prefix) for name in walk(root, prefix)
+        }
+    except (OSError, ValueError) as exc:
+        raise GraphError("source_path_unavailable_or_linked") from exc
+
+
+def sources(root: Path) -> tuple[dict[str, bytes], dict[str, str], list[dict[str, str]]]:
+    try:
+        names = sorted(source_paths(root))
         if len(names) > MAX_FILES:
             raise GraphError("too_many_files")
         content: dict[str, bytes] = {}
@@ -112,7 +181,7 @@ def sources(root: Path) -> tuple[dict[str, bytes], dict[str, str], list[dict[str
         total = 0
         for name in names:
             try:
-                raw = fs.read(root, name, limit=MAX_FILE)
+                raw = fs.read(root, name, limit=MAX_FILE, share_read=True)
             except ValueError:
                 # Both links and oversized files fail; never present the old graph as fresh.
                 fs.no_link(root / name)
@@ -146,7 +215,7 @@ def snapshot(root: Path) -> dict[str, Any]:
         manifest = {
             "schema": SCHEMA,
             "extractor": EXTRACTOR,
-            "policy": "structure-public-code-v1",
+            "policy": POLICY,
             "files": hashes,
         }
         graph = structure.document()
@@ -166,7 +235,7 @@ def snapshot(root: Path) -> dict[str, Any]:
 def locked(root: Path, relative: str) -> Iterator[None]:
     """One writer. No lock file is created in --read-only mode."""
     with fs.parents(root, relative, create=True) as path:
-        for attempt in range(20):
+        for attempt in range(100):
             try:
                 stream = fs.opened(path, create=not path.exists(), write=True)
                 opened = stream.__enter__()
@@ -180,7 +249,7 @@ def locked(root: Path, relative: str) -> Iterator[None]:
                 if "opened" in locals():
                     stream.__exit__(None, None, None)
                     del opened
-                if attempt == 19:
+                if attempt == 99:
                     raise GraphError("writer_busy") from None
                 time.sleep(0.1)
         try:
@@ -189,8 +258,10 @@ def locked(root: Path, relative: str) -> Iterator[None]:
             stream.__exit__(None, None, None)
 
 
-def persist(root: Path, doc: dict[str, Any]) -> None:
+def build(root: Path) -> dict[str, Any]:
     with locked(root, "data/codegraph/index.lock"):
+        # Take the snapshot under the writer lock so a slower old build cannot publish last.
+        doc = snapshot(root)
         # Cache is output, never a source of executable instructions or query results.
         raw = canonical(doc)
         with fs.parents(root, CACHE, create=True) as target:
@@ -205,12 +276,16 @@ def persist(root: Path, doc: dict[str, Any]) -> None:
                 os.replace(temporary, target)
             finally:
                 temporary.unlink(missing_ok=True)
+        return doc
 
 
 def meta(doc: dict[str, Any]) -> dict[str, Any]:
     graph = doc["graph"]
     return {
         "snapshot_id": doc["snapshot_id"],
+        "schema": doc["manifest"]["schema"],
+        "extractor": doc["manifest"]["extractor"],
+        "policy": doc["manifest"]["policy"],
         "complete": doc["complete"],
         "files": len(doc["manifest"]["files"]),
         "nodes": len(graph["nodes"]),
@@ -334,9 +409,7 @@ def main() -> int:
         parser.error("export writes files; --read-only forbids export")
     try:
         root = args.root.absolute()
-        doc = snapshot(root)
-        if not args.read_only:
-            persist(root, doc)
+        doc = snapshot(root) if args.read_only else build(root)
         result = meta(doc)
         if args.command == "search":
             matches = select(doc, args.query)

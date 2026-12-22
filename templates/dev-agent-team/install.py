@@ -124,13 +124,19 @@ def rendered_rules(roles, parallelism, version):
         "and observable evidence to return.",
         "",
         f"Use up to {parallelism} concurrent specialists within the actual runtime limit.",
-        "Prefer the project agent when selectable. Otherwise pass the equivalent read-only "
-        "contract when delegation is supported. Report if independent review is unavailable.",
+        "Prefer the project agent when selectable. Otherwise read its profile in "
+        "`.codex/agents/dev-team-<role>.toml` and pass its read-only instructions. "
+        "For Oracle and Reviewer, use a fresh context (`fork_turns='none'`) and explicitly "
+        "set the listed model and reasoning effort when supported. "
+        "Report if the requested model or independent review is unavailable.",
         "",
     ]
     for role, info in roles.items():
         if role != "primary" and info["enabled"]:
-            lines.append(f"- **{info['callsign']}** (`dev_team_{role}`). {info['trigger']}")
+            binding = f"`dev_team_{role}`"
+            if role in {"oracle", "reviewer"}:
+                binding += f", `{info['model']}`, `{info['model_reasoning_effort']}`"
+            lines.append(f"- **{info['callsign']}** ({binding}). {info['trigger']}")
     if roles["reviewer"]["enabled"]:
         lines += [
             "",

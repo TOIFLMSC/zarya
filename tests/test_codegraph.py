@@ -156,6 +156,12 @@ def test_no_private_folder_body_docstring_comment_or_constant_is_retained(tmp_pa
         "docs/product-brief.md",
         "docs/private.md",
         "tests/data/private.py",
+        "deploy/local-secrets.py",
+        ".github/workflows/private.yml",
+        "templates/pull-cd/private.md",
+        "src/zarya/prompts.example.json",
+        "src/zarya/e5_assets/private.py",
+        "web/src/assets/zarya.ico",
     ):
         put(root, path, secret)
     put(
@@ -182,6 +188,104 @@ def test_no_private_folder_body_docstring_comment_or_constant_is_retained(tmp_pa
     export_vault(root, output, doc)
     assert secret not in "".join(p.read_text(encoding="utf-8") for p in output.rglob("*.md"))
     assert secret not in (output / "graph.json").read_text(encoding="utf-8")
+
+
+def test_saved_build_takes_snapshot_inside_writer_lock(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    root = repository(tmp_path)
+    original = cg.locked
+
+    @contextmanager
+    def delayed_lock(root, relative):
+        with original(root, relative):
+            put(root, "docs/task-state.md", "Changed while waiting for the writer.")
+            yield
+
+    monkeypatch.setattr(cg, "locked", delayed_lock)
+    doc = cg.build(root)
+    assert doc["snapshot_id"] == cg.snapshot(root)["snapshot_id"]
+    assert json.loads((root / cg.CACHE).read_bytes()) == doc
+
+
+def test_public_development_files_participate_in_fresh_snapshots(tmp_path):
+    root = repository(tmp_path)
+    original = cg.snapshot(root)
+    content = {
+        ".github/workflows/ci.yml": "name: CI\n",
+        "deploy/deployer.py": "def promote(): pass\n",
+        "templates/pull-cd/controller.py": "def deploy(): pass\n",
+        "docs/pull-deployment.md": "See deploy/deployer.py.\n",
+        "docs/disk-backup.md": "See pull-deployment.md.\n",
+        "docs/task-state.md": "Task state.\n",
+        "src/zarya/e5_license.txt": "License.\n",
+        "scripts/check-upgrade.py": "def check_upgrade(): pass\n",
+        "pyproject.toml": "[project]\n",
+        "web/vite.config.ts": "export const config = {};\n",
+        "web/src/assets/theme.css": ":root { color: black; }\n",
+    }
+    for path, source in content.items():
+        put(root, path, source)
+    added = cg.snapshot(root)
+    assert set(added["manifest"]["files"]) - set(original["manifest"]["files"]) == content.keys()
+    assert [(match["path"], match["kind"]) for match in cg.select(added, "promote")] == [
+        ("deploy/deployer.py", "function"),
+    ]
+    assert any(
+        e["target"] == "file:deploy/deployer.py" and e["kind"] == "document_links_to"
+        for e in added["graph"]["edges"]
+    )
+
+    put(root, ".github/workflows/ci.yml", "name: New CI\n")
+    edited = cg.snapshot(root)
+    assert edited["snapshot_id"] != added["snapshot_id"]
+    put(root, "web/src/assets/theme.css", ":root { color: white; }\n")
+    assert cg.snapshot(root)["snapshot_id"] != edited["snapshot_id"]
+    (root / "docs/disk-backup.md").rename(root / "docs/private.md")
+    (root / "deploy/deployer.py").unlink()
+    removed = cg.snapshot(root)
+    assert not cg.select(removed, "promote")
+    assert "docs/disk-backup.md" not in removed["manifest"]["files"]
+    put(root, "docs/private.md", "Private edits do not affect the graph.\n")
+    assert cg.snapshot(root)["snapshot_id"] == removed["snapshot_id"]
+
+
+def test_exact_source_can_disappear_but_rejects_a_dangling_link(tmp_path, monkeypatch):
+    root = repository(tmp_path)
+    path = put(root, "deploy/install.sh", "#!/bin/sh\n")
+    assert "deploy/install.sh" in cg.snapshot(root)["manifest"]["files"]
+    path.unlink()
+    assert "deploy/install.sh" not in cg.snapshot(root)["manifest"]["files"]
+    try:
+        path.symlink_to("missing.sh")
+    except OSError:
+        # Windows may deny symlink creation. Reproduce the absent target with a rejected path.
+        no_link = cg.fs.no_link
+
+        def reject_link(candidate):
+            if candidate == path:
+                raise ValueError("test reparse point")
+            no_link(candidate)
+
+        monkeypatch.setattr(cg.fs, "no_link", reject_link)
+    with pytest.raises(cg.GraphError, match="source_path_unavailable_or_linked"):
+        cg.snapshot(root)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file sharing modes")
+def test_windows_readonly_cli_shares_sources_with_another_reader(tmp_path):
+    root = repository(tmp_path)
+    expected = cg.snapshot(root)["snapshot_id"]
+    handle = cg.fs.win_open(root / "src/zarya/helpers.py", 0x80000000, 3, 0x00200000, 1)
+    try:
+        command = [sys.executable, "-m", "zarya.codegraph", "--root", str(root)]
+        result = subprocess.run(
+            [*command, "--read-only", "status"], capture_output=True, encoding="utf-8", check=True
+        )
+    finally:
+        cg.fs.win_close(handle)
+    assert json.loads(result.stdout)["snapshot_id"] == expected
+    assert not (root / "data").exists()
 
 
 def test_frontend_hints_ignore_comments_strings_and_sql_literals(tmp_path):
