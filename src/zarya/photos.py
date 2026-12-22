@@ -18,7 +18,7 @@ from zarya.dialogue_logic import CURRENT_MEDIA_REQUEST
 from zarya.media_processing import MAX_MEDIA_BYTES
 from zarya.models import Settings
 from zarya.openai_adapter import ModelAdapter, ModelResult, estimate_cost, pricing_profile
-from zarya.photo_logic import PHOTO_REASONING, admit
+from zarya.photo_logic import PHOTO_REASONING, SOURCE_ALREADY_ADMITTED, admit
 from zarya.source_material import accepted, visual_sizes
 from zarya.telegram_content import document_kind
 from zarya.telegram_store import TelegramStore, row, stamp
@@ -89,6 +89,7 @@ class PhotoEngine:
         settings: Settings,
         *,
         job_id: int | None = None,
+        history: bool = False,
     ) -> None:
         """Admit retained legacy attachments only on an addressed source request."""
         for message_id in message_ids:
@@ -104,10 +105,7 @@ class PhotoEngine:
                 conn,
                 "SELECT 1 FROM photo_items i JOIN photo_batches b ON b.id=i.batch_id "
                 "WHERE i.bot_id=? AND i.chat_id=? AND i.message_id=? AND i.event_id=? "
-                "AND b.access_version=? AND (b.state!='cancelled' "
-                "OR COALESCE(b.error_code,'') NOT IN ('edited','stale_request') "
-                "OR EXISTS (SELECT 1 FROM model_calls c WHERE c.photo_batch_id=b.id "
-                "AND c.state IN ('started','unknown'))) LIMIT 1",
+                f"AND b.access_version=? AND {SOURCE_ALREADY_ADMITTED} LIMIT 1",
                 (bot, chat, message_id, source[0], grant),
             )
             if not existing:
@@ -122,6 +120,7 @@ class PhotoEngine:
                     settings,
                     False,
                     addressed_source=True,
+                    history_job=job_id if history else None,
                 )
                 if batch is not None and job_id is not None:
                     await conn.execute(

@@ -106,8 +106,13 @@ async def valid(
         humans: dict[int, dict[str, Any]] = {}
         parts: dict[int, dict[str, Any]] = {}
         media: dict[int, dict[str, Any]] = {}
+        observations: set[int] = set()
         summaries: dict[int, str] = {}
         for _, document in documents:
+            observations.update(
+                ref["batch_id"] for ref in document.get("photo_refs", [])
+                if ref.get("observation_only")
+            )
             for r in document.get("context_refs", {}).get("humans", []):
                 previous = humans.get(r["message_id"])
                 if previous and previous != r:
@@ -126,6 +131,19 @@ async def valid(
             conn, bot, chat, grant, list(humans.values()), cutoff
         ):
             return False
+        # The originals above cover every member of a digest album. Also check
+        # that the observation is still available, including in a reply's ancestry.
+        if observations:
+            available = await read.all(
+                conn,
+                "SELECT id FROM photo_batches WHERE bot_id=? AND chat_id=? AND access_version=? "
+                "AND id IN (SELECT value FROM json_each(?)) AND state IN ('completed','cache') "
+                "AND result IS NOT NULL AND (SELECT COALESCE(json_extract(document,"
+                "'$.photo_enabled'),1) FROM settings WHERE id=1)",
+                (bot, chat, grant, json.dumps(sorted(observations))),
+            )
+            if len(available) != len(observations):
+                return False
         summary_rows = (
             await read.all(
                 conn,
