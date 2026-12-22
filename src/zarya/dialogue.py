@@ -13,6 +13,7 @@ from zarya import (
     behavior,
     context_budget,
     group_history,
+    group_history_media,
     group_routing,
     message_batches,
     message_links,
@@ -704,6 +705,22 @@ class DialogueEngine:
                     return {"skip": True}
             payload.pop("post_text_first", None)
             payload.pop("retry_preflight_refs", None)
+            history_photos: list[dict[str, Any]] = []
+            history_media: list[dict[str, Any]] = []
+            if (
+                digest and should_answer and not digest["plan"]["attribution"]
+                and not digest["plan"]["assessment"] and trigger != "initiative"
+            ):
+                waiting = await group_history_media.collect(
+                    conn, bot_id, chat_id, access_version, job_id, settings, settings_row[0],
+                    self.media, self.photos, digest_entries, digest_refs, payload,
+                    history_media, history_photos,
+                )
+                if waiting:
+                    await conn.execute(
+                        "UPDATE jobs SET payload=? WHERE id=?", (json.dumps(payload), job_id)
+                    )
+                    return {"skip": True}
             payload["source_message_ids"] = target_ids
             await conn.execute(
                 "UPDATE jobs SET payload=? WHERE id=?", (json.dumps(payload), job_id)
@@ -712,6 +729,7 @@ class DialogueEngine:
                 should_answer
                 and trigger != "initiative"
                 and self.media
+                and not digest
                 and not avatar
                 and not reply_only
                 and not find_message_link
@@ -734,6 +752,7 @@ class DialogueEngine:
                 and trigger != "initiative"
                 and settings.photo_enabled
                 and self.photos
+                and not digest
                 and not avatar
                 and not reply_only
                 and not find_message_link
@@ -898,7 +917,7 @@ class DialogueEngine:
             }
             if (reply_target_id := explicit_reply(message).get("message_id")) is not None:
                 incoming["in_reply_to"] = reply_target_id
-            photo_refs: list[dict[str, Any]] = []
+            photo_refs = history_photos
             selected_material = [dict(m) for m in material["messages"]]
             if (
                 self.photos
@@ -919,7 +938,7 @@ class DialogueEngine:
                 photo_refs = await self.photos.refs(
                     conn, bot_id, chat_id, access_version, target_ids
                 )
-            media_refs = []
+            media_refs = history_media
             if self.media and settings.media_enabled and not (
                 find_message_link or post_unreadable or digest or digest_error
             ):
@@ -1149,7 +1168,7 @@ class DialogueEngine:
             budget.update(
                 stage="assembled", decision="pending" if should_answer else "not_requested"
             )
-            if photo_refs:
+            if photo_refs and not digest:
                 budget["state"] = "preparing"
             snapshot = {
                 # Snapshot is assembled inside the ingestion gate/write transaction.
@@ -1184,7 +1203,8 @@ class DialogueEngine:
                 "prompt_bundle_sha256": prompts.sha256,
                 "answer_mode": mode,
                 "writing_style": style,
-                "delivery_layout": {
+                "delivery_layout": {"split_paragraphs": False, "preferred_chars": 1600}
+                if digest and not digest["plan"]["attribution"] else {
                     "split_paragraphs": random.random() < 0.7,
                     "preferred_chars": {"brief": 320, "analysis": 400, "detailed": 550}[mode],
                 },
@@ -1742,7 +1762,8 @@ class DialogueEngine:
         local_start = perf_counter()
         budget = context_budget.inspect(
             request,
-            expected_images=len(work["snapshot"].get("photo_refs", [])) if self.photos else 0,
+            expected_images=len(work["snapshot"].get("photo_refs", []))
+            if self.photos and not work["snapshot"].get("group_history") else 0,
         )
         timings.add_duration(work.setdefault("timings", {}), "prepare_local_ms", local_start)
         budget["stage"] = "final"
@@ -1903,7 +1924,7 @@ class DialogueEngine:
                             )
             local_start = perf_counter()
             refs = work.get("snapshot", {}).get("photo_refs", [])
-            if self.photos and refs:
+            if self.photos and refs and not work["snapshot"].get("group_history"):
                 request = await self.photos.attach(request, refs)
             request = context_budget.pack(request)
             timings.add_duration(measured, "prepare_local_ms", local_start)
@@ -2375,7 +2396,7 @@ class DialogueEngine:
                     ),
                 },
             }
-            if self.photos and saved.get("photo_refs"):
+            if self.photos and saved.get("photo_refs") and not saved.get("group_history"):
                 # Validate assets and current permissions before creating a paid call record.
                 await self.photos.attach(saved["request"], saved["photo_refs"])
             if saved.get("behavior"):
@@ -2442,6 +2463,10 @@ class DialogueEngine:
                     raise ValueError("Контекст аватарки недоступен; отправь новый запрос")
                 if not await media_refs_valid(conn, saved.get("media_refs", [])):
                     raise ValueError("Медиа недоступно; отправьте новое сообщение")
+                if saved.get("group_history"):
+                    for ref in saved.get("photo_refs", []):
+                        if not self.photos or not await self.photos.valid(conn, ref["batch_id"]):
+                            raise ValueError("Фото недоступно; отправьте новое сообщение")
                 if saved.get("source_manifest"):
                     if not await source_valid(
                         conn,

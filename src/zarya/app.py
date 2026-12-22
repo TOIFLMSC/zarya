@@ -31,6 +31,7 @@ from zarya.dialogue import DialogueEngine
 from zarya.graph import GraphRepository, GraphUnavailable, vault_zip
 from zarya.media import MediaEngine
 from zarya.media_library import listing as media_library_listing
+from zarya.media_logic import DIGEST_MEDIA_LIMIT, MEDIA_REQUEST_LIMIT
 from zarya.media_processing import MediaProcessor
 from zarya.memory import MemoryEngine
 from zarya.models import (
@@ -882,7 +883,8 @@ def create_app(
                 "voice": settings.voice_max_seconds,
                 "video": settings.video_max_seconds,
                 "frames": settings.video_max_frames,
-                "items": 3,
+                "items": MEDIA_REQUEST_LIMIT,
+                "digest_items": DIGEST_MEDIA_LIMIT,
             },
         }
 

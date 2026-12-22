@@ -452,6 +452,73 @@ async def test_attribution_does_not_use_unrelated_verbatim_quote(tmp_path, audit
         assert audit["requester_speaker"] is None
 
 
+async def test_recent_digest_delivers_only_verified_conversation_and_keeps_coverage(tmp_path):
+    now = int(time.time())
+    model = HistoryModel()
+    model.plan.update(period="recent", limit=200)
+    opening = "Вы спорили, можно ли снимать ролики для души и при этом на них зарабатывать."
+    example = "Герман привёл пример. Один ролик в неделю ещё можно делать вручную, тысячу уже нет."
+    generate = model.generate
+
+    async def draft(request):
+        result = await generate(request)
+        if request.get("text", {}).get("format", {}).get("name") != group_history.ANSWER:
+            return result
+        messages = json.loads(request["input"])["messages"]
+
+        def paragraph(text, *indices):
+            return {
+                "text": text, "quote": None,
+                "sources": [
+                    {k: messages[i][k] for k in ("message_id", "speaker")} for i in indices
+                ],
+            }
+
+        return ModelResult(text=json.dumps({"points": [
+            paragraph(opening, 0, 1, 2),
+            paragraph("Герман уже заработал миллион.", 2),
+            paragraph(example, 1),
+        ]}))
+
+    model.generate = draft
+    model.approved = [0, 2]
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        first = chat_message(2, "А если снимаешь для души, зачем думать о деньгах?", now)
+        second = chat_message(3, "Один ролик в неделю руками осилю, тысячу нет.", now,
+                              sender=53, name="Герман")
+        second["message"]["from"]["last_name"] = "Примеров"
+        await store.ingest("999", "zarya_test", [
+            first, second,
+            chat_message(4, "Как заработать миллион на роликах", now, sender=53,
+                         name="Герман", forward_date=now - 100),
+            chat_message(5, "", now, sender=54, name="Саша",
+                         photo=[{"file_id": "p", "width": 10, "height": 10}]),
+            chat_message(6, "А" * 801, now, sender=55, name="саша"),
+            *[chat_message(i, "Ага", now) for i in range(7, 202)],
+            chat_message(202, "Заря, что вы тут наобсуждали за последние 200 сообщений?", now),
+        ])
+        dialogue = DialogueEngine(store, model, group_history_offset="+03:00")
+        work = await answer_group(store, dialogue, None, 202)
+        expected = opening + "\n\n" + example
+        assert await store.db.all(
+            "SELECT json_extract(payload,'$.text') FROM outbox WHERE job_id=?", (work["job_id"],)
+        ) == [(expected,)]
+        info = work["snapshot"]["group_history"]
+        assert len(info["speaker_by_message"]) == 200
+        assert info["without_text"] == info["partial"] == 1
+        data = json.loads(work["request"]["input"])
+        assert data["participants"] == {"1": "Собеседник", "2": "Герман"}
+        assert data["requester_speaker"] == 1
+        audit = json.loads(model.calls[-1]["input"])
+        assert audit["points"][1]["sources"][0]["forwarded"] is True
+        assert audit["points"][2]["sources"][0]["speaker_name"] == "Герман"
+        assert len(model.calls) == 3
+        settings = await store.db.settings()
+        replay = await dialogue.replay(work["run_id"], "paid", settings.version)
+        assert replay["response"] == expected
+
+
 @pytest.mark.parametrize(("limit", "overflow"), [(500, False), (None, False), (500, True)])
 async def test_group_summary_reads_chat_before_question_and_inherits_scope(
     tmp_path, monkeypatch, limit, overflow
@@ -512,9 +579,8 @@ async def test_group_summary_reads_chat_before_question_and_inherits_scope(
             assert len(delivered) == 1
             assert "Контекст не помещается" in json.loads(delivered[0][0])["text"]
             return
-        assert any("Анна" in json.loads(payload)["text"] for (payload,) in delivered)
-        coverage = "500 из 500" if limit else "обработано сообщений — 503"
-        assert any(coverage in json.loads(payload)["text"] for (payload,) in delivered)
+        assert data["participants"] == {"1": "Анна"}
+        assert [json.loads(payload)["text"] for (payload,) in delivered] == [model.prose]
         await deliver(store, first, 507)
         model.plan.update(follow_up=True, period=None, limit=150, focus="покер")
         model.scope = {"source": "history", "evidence": "Последние 150"}
@@ -534,7 +600,7 @@ async def test_group_summary_reads_chat_before_question_and_inherits_scope(
         follow = await answer_group(store, dialogue, research, 509)
         data = json.loads(follow["request"]["input"])
         assert data["focus"] == "покер"
-        assert data["previous_text"]
+        assert data["previous_text"] == model.prose
         assert [m["message_id"] for m in data["messages"]] == list(range(356, 506))
         assert await store.db.one("SELECT count(*) FROM research_runs") == (0,)
 
@@ -561,7 +627,7 @@ async def test_uncounted_followup_to_a_capped_legacy_digest_keeps_its_window(tmp
             )
         await deliver(store, first, 356)
         model.plan.update(follow_up=True, period=None, limit=None, focus="детали")
-        model.scope = {"source": "history", "evidence": "По ленте"}
+        model.scope = {"source": "history", "evidence": "в деталях"}
         reply = {"message_id": 356, "from": {"id": 999, "is_bot": True}}
         await store.ingest(
             "999", "zarya_test",
@@ -685,7 +751,7 @@ async def test_names_and_quotes_in_free_text_cannot_replace_original_attribution
         )
         result = await answer_group(store, dialogue, None, 4)
         ctx = json.loads(result["request"]["input"])
-        assert ctx["participants"] == ({"1": "Анна", "2": "Иван"} if attribution else {})
+        assert ctx["participants"] == {"1": "Анна", "2": "Иван"}
         assert ctx["requester_speaker"] is None
         state, text = await store.db.one(
             "SELECT state,response FROM dialogue_runs WHERE id=?", (result["run_id"],)

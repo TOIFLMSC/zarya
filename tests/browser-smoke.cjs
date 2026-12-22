@@ -575,6 +575,11 @@ async function openSettingsSection(page, title) {
   await page.setViewportSize({ width: 1440, height: 1000 });
   await navigate(page, "Медиа");
   await context.request.get(`${origin}/fixture-media`);
+  const mediaLimits = page.getByText("Модели и ограничения обработки", { exact: true });
+  await mediaLimits.click();
+  await page.getByText(/до 3 вложений на обычный запрос/).waitFor();
+  await page.getByText(/платно разобрать до 10 новых вложений/).waitFor();
+  await mediaLimits.click();
   for (let attempt = 0; attempt < 80; attempt++) {
     const response = await context.request.get(
       `${origin}/api/media?scope=group`,

@@ -141,7 +141,7 @@ export type MediaLibrary = Omit<MediaList, "items" | "limits"> & {
   photo_model: string;
   known_cost_usd: number | null;
   unknown_cost_calls: number;
-  limits: { voice: number; video: number; frames: number; items: number };
+  limits: { voice: number; video: number; frames: number; items: number; digest_items: number };
 };
 export type MediaDetail = MediaItem & {
   available: boolean;

@@ -14,6 +14,13 @@ from zarya.telegram_content import document_kind
 PHOTO_REASONING = "high"
 PROCESSING_VERSION = "vision-v3-auto-high-jpeg2048-alpha-white"
 
+# A cancelled, unpaid request may be replaced. Never restart an uncertain paid call.
+SOURCE_ALREADY_ADMITTED = (
+    "(b.state!='cancelled' OR COALESCE(b.error_code,'') NOT IN ('edited','stale_request') "
+    "OR EXISTS (SELECT 1 FROM model_calls c WHERE c.photo_batch_id=b.id "
+    "AND c.state IN ('started','unknown')))"
+)
+
 # Outer query aliases: jobs j, events e. Used by both dialogue and typing admission.
 PHOTO_WAIT = (
     "(COALESCE(json_extract(j.payload,'$.post_text_first'),0)=0 AND "
@@ -43,6 +50,7 @@ async def admit(
     edited: bool,
     *,
     addressed_source: bool = False,
+    history_job: int | None = None,
 ) -> tuple[int | None, int | None, bool]:
     """Return batch, existing album job, and whether a new answer job may be made."""
     lazy_image = bool(message.get("sticker")) or document_kind(message) == "photo"
@@ -116,6 +124,9 @@ async def admit(
         if message.get("media_group_id")
         else (f"photo:{message['message_id']}:{event}")
     )
+    # An on-demand digest must never join a collecting album from another request.
+    if history_job is not None:
+        key = f"digest:{history_job}:{key}"
     unchanged: list[Any] = []
     if edited and (message.get("media_group_id") or (revision and revision[0])):
         if message.get("media_group_id"):
@@ -180,7 +191,8 @@ async def admit(
         cursor = await conn.execute(
             "INSERT INTO photo_batches(bot_id,chat_id,scope,access_version,album_key,generation,"
             "state,model,processing_version,created_at,collect_until,collect_deadline,"
-            "leader_job_id,leader_message_id,error_code) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "leader_job_id,leader_message_id,error_code,request_job_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 bot,
                 chat,
@@ -197,6 +209,7 @@ async def admit(
                 existing_job,
                 message["message_id"],
                 "queue_limit" if overflow else None,
+                history_job,
             ),
         )
         batch = cursor.lastrowid

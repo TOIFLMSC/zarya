@@ -10,7 +10,15 @@ from typing import Any, Protocol
 from pydantic import ValidationError
 
 from zarya.media_analysis import VideoObservation
-from zarya.media_logic import current_dependency, current_job, purge, purge_analysis, valid
+from zarya.media_logic import (
+    DIGEST_MEDIA_LIMIT,
+    MEDIA_REQUEST_LIMIT,
+    current_dependency,
+    current_job,
+    purge,
+    purge_analysis,
+    valid,
+)
 from zarya.media_processing import AUDIO_KINDS, MAX_MEDIA_BYTES, MediaProcessor
 from zarya.memory_logic import admit as admit_memory
 from zarya.models import Settings
@@ -59,9 +67,12 @@ class MediaEngine:
         targets: list[int],
         settings: Settings,
         version: int,
+        *,
+        digest: bool = False,
     ) -> bool:
         if not settings.media_enabled:
             return False
+        limit = DIGEST_MEDIA_LIMIT if digest else MEDIA_REQUEST_LIMIT
         waiting = False
         for message_id in list(dict.fromkeys(targets))[:10]:
             source = await accepted(conn, bot, chat, grant, message_id)
@@ -75,19 +86,27 @@ class MediaEngine:
             attachment = message[native or "document"]
             existing = await row(
                 conn,
-                "SELECT id,state FROM media_runs WHERE bot_id=? AND "
+                "SELECT id,state,error_code FROM media_runs WHERE bot_id=? AND "
                 "chat_id=? AND access_version=? AND event_id=? "
                 "ORDER BY (processing_version=?) DESC,id DESC LIMIT 1",
                 (bot, chat, grant, event, VERSION),
             )
-            if not existing:
-                # Up to three media files per addressed request; the rest are explicit omissions.
+            # No paid work has started for these omissions. A new request must
+            # pass today's metadata checks and pin its own models and limits.
+            if not existing or (
+                existing[1] == "unavailable"
+                and existing[2] in {"request_media_limit", "stale_request"}
+                and not await row(
+                    conn, "SELECT 1 FROM model_calls WHERE media_run_id=?", (existing[0],)
+                )
+            ):
+                # Digest admission has already reserved space for any new photos.
                 count = await row(
                     conn,
                     "SELECT COUNT(*) FROM media_dependencies md JOIN media_runs mr "
                     "ON mr.id=md.media_run_id WHERE md.job_id=? "
-                    "AND COALESCE(mr.error_code,'')!='request_media_limit'",
-                    (job,),
+                    "AND md.media_run_id!=? AND COALESCE(mr.error_code,'')!='request_media_limit'",
+                    (job, existing[0] if existing else -1),
                 )
                 limits = {
                     "voice": settings.voice_max_seconds,
@@ -97,7 +116,7 @@ class MediaEngine:
                 }
                 error = (
                     "request_media_limit"
-                    if count[0] >= 3
+                    if count[0] >= limit
                     else "file_size"
                     if attachment.get("file_size", 0) > MAX_MEDIA_BYTES
                     else "duration_limit"
@@ -109,58 +128,43 @@ class MediaEngine:
                     if not self.adapter or not self.speech
                     else None
                 )
-                cursor = await conn.execute(
-                    "INSERT INTO media_runs(bot_id,chat_id,scope,access_version,message_id,"
-                    "event_id,"
-                    "kind,file_id,state,processing_version,asr_model,model,settings_version,"
-                    "limits,error_code,created_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        bot,
-                        chat,
-                        scope,
-                        grant,
-                        message_id,
-                        event,
-                        kind,
-                        str(attachment.get("file_id", "")),
-                        "unavailable" if error else "queued",
-                        VERSION,
-                        settings.asr_model,
-                        settings.media_model,
-                        version,
-                        json.dumps(limits),
-                        error,
-                        stamp(),
-                    ),
-                )
-                existing = (cursor.lastrowid, "unavailable" if error else "queued")
-            elif existing[1] == "unavailable":
-                retry = await row(
-                    conn, "SELECT error_code FROM media_runs WHERE id=?", (existing[0],)
-                )
-                count = await row(
-                    conn,
-                    "SELECT COUNT(*) FROM media_dependencies md JOIN media_runs mr "
-                    "ON mr.id=md.media_run_id WHERE md.job_id=? AND md.media_run_id!=? "
-                    "AND COALESCE(mr.error_code,'')!='request_media_limit'",
-                    (job, existing[0]),
-                )
-                paid = await row(
-                    conn, "SELECT 1 FROM model_calls WHERE media_run_id=?", (existing[0],)
-                )
-                if (
-                    retry[0] in {"request_media_limit", "stale_request"}
-                    and count[0] < 3
-                    and not paid
-                ):
+                if existing:
+                    state = "unavailable" if error else "queued"
                     await conn.execute(
-                        "UPDATE media_runs SET state='queued',error_code=NULL,"
-                        "analysis_context='{}' "
-                        "WHERE id=?",
-                        (existing[0],),
+                        "UPDATE media_runs SET state=?,error_code=?,analysis_context='{}',"
+                        "limits=?,asr_model=?,model=?,settings_version=?,processing_version=?,"
+                        "finished_at=NULL WHERE id=?",
+                        (state, error, json.dumps(limits), settings.asr_model, settings.media_model,
+                         version, VERSION, existing[0]),
                     )
-                    existing = (existing[0], "queued")
+                    existing = (existing[0], state)
+                else:
+                    cursor = await conn.execute(
+                        "INSERT INTO media_runs(bot_id,chat_id,scope,access_version,message_id,"
+                        "event_id,"
+                        "kind,file_id,state,processing_version,asr_model,model,settings_version,"
+                        "limits,error_code,created_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            bot,
+                            chat,
+                            scope,
+                            grant,
+                            message_id,
+                            event,
+                            kind,
+                            str(attachment.get("file_id", "")),
+                            "unavailable" if error else "queued",
+                            VERSION,
+                            settings.asr_model,
+                            settings.media_model,
+                            version,
+                            json.dumps(limits),
+                            error,
+                            stamp(),
+                        ),
+                    )
+                    existing = (cursor.lastrowid, "unavailable" if error else "queued")
             await conn.execute(
                 "INSERT OR IGNORE INTO media_dependencies VALUES (?,?)", (job, existing[0])
             )
@@ -743,7 +747,7 @@ class MediaEngine:
                 "video": settings.video_max_seconds,
                 "frames": settings.video_max_frames,
                 "bytes": MAX_MEDIA_BYTES,
-                "items": 3,
+                "items": MEDIA_REQUEST_LIMIT,
             },
         }
 

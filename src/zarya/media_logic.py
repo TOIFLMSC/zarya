@@ -10,6 +10,9 @@ from zarya.dialogue_logic import CURRENT_MEDIA_REQUEST
 from zarya.models import Settings
 from zarya.source_material import valid as source_valid
 
+MEDIA_REQUEST_LIMIT = 3
+DIGEST_MEDIA_LIMIT = 10
+
 MEDIA_WAIT = (
     "EXISTS (SELECT 1 FROM media_dependencies md JOIN media_runs mr "
     "ON mr.id=md.media_run_id WHERE md.job_id=j.id AND mr.state IN "
