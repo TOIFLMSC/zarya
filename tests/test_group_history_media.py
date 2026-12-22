@@ -281,6 +281,48 @@ async def test_ten_new_videos_fit_one_digest_and_the_eleventh_is_not_queued(tmp_
         assert await dialogue.media.claim("999") is None
 
 
+@pytest.mark.parametrize("reason", ["request_media_limit", "stale_request"])
+async def test_first_paid_admission_uses_current_video_settings(tmp_path, reason):
+    async with store_at(tmp_path) as store:
+        await ready(store)
+        dialogue, _ = engines(store, tmp_path, 2)
+        long = attachment(2, "video")
+        long["message"]["video"]["duration"] = 90
+        await store.ingest(
+            "999",
+            "zarya_test",
+            [
+                long,
+                attachment(3, "video"),
+                chat_message(4, "Заря, о чём говорили?", int(time.time())),
+            ],
+        )
+        async with store.db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO media_runs(bot_id,chat_id,scope,access_version,message_id,event_id,"
+                "kind,file_id,state,processing_version,asr_model,model,settings_version,limits,"
+                "created_at,error_code) SELECT bot_id,chat_id,'group',access_version,message_id,"
+                "event_id,'video','file','unavailable','fixture','old','old',1,"
+                "'{\"video\":120}','now',? FROM participant_messages WHERE message_id IN (2,3)",
+                (reason,),
+            )
+            await conn.execute(
+                "UPDATE settings SET document=json_set(document,'$.video_max_seconds',10,"
+                "'$.video_max_frames',2,'$.asr_model','gpt-4o-transcribe')"
+            )
+        await start_digest(store, dialogue)
+        assert await store.db.all(
+            "SELECT message_id,state,error_code,json_extract(limits,'$.video'),"
+            "json_extract(limits,'$.frames'),asr_model FROM media_runs ORDER BY message_id"
+        ) == [
+            (2, "unavailable", "duration_limit", 10, 2, "gpt-4o-transcribe"),
+            (3, "queued", None, 10, 2, "gpt-4o-transcribe"),
+        ]
+        await process(dialogue.media)
+        assert await dialogue.media.claim("999") is None
+        assert len(dialogue.media.speech.calls) == 1
+
+
 async def test_full_digest_budget_does_not_start_older_paid_work(tmp_path):
     async with store_at(tmp_path) as store:
         await ready(store)
