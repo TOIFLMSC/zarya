@@ -2282,9 +2282,11 @@ class DialogueEngine:
                 " AND (r.chat_id=? OR CAST(r.id AS TEXT)=? OR instr(fold(" + title + "),?) "
                 "OR (NOT COALESCE(json_extract(r.snapshot,'$.invalidated'),0) AND "
                 "(instr(fold(r.response),?) OR "
-                "instr(fold(json_extract(r.snapshot,'$.incoming.text')),?))))"
+                "instr(fold(json_extract(r.snapshot,'$.incoming.text')),?) OR "
+                "EXISTS(SELECT 1 FROM json_each(r.snapshot,'$.current_messages') m "
+                "WHERE instr(fold(json_extract(m.value,'$.text')),?)))))"
             )
-            args += (query, query) + (query.casefold(),) * 3
+            args += (query, query) + (query.casefold(),) * 4
         source = " FROM dialogue_runs r" + condition
         select = (
             "SELECT r.id,r.chat_id,r.thread_id,r.trigger,r.state,r.created_at,r.mode,"

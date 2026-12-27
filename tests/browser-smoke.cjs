@@ -418,6 +418,31 @@ async function openSettingsSection(page, title) {
   await page.getByText("Без вызова модели", { exact: true }).waitFor();
   assert.equal(await page.getByRole("button", { name: "Новый запрос к модели (платно)", exact: true }).isDisabled(), true);
   await page.unroute(avatarDetailRoute);
+  // Hold the previous listing until a newer detail poll has reported invalidation.
+  let releaseList;
+  const gate = new Promise(resolve => { releaseList = resolve; });
+  await page.route("**/api/dialogues?*", async route => {
+    const response = await route.fetch();
+    await gate;
+    await route.fulfill({response});
+  });
+  await page.route(avatarDetailRoute, async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    body.snapshot.invalidated = true;
+    body.response = null;
+    body.snapshot.incoming.text = "";
+    await route.fulfill({response, json:body});
+  });
+  const invalidation = page.waitForResponse(avatarDetailRoute);
+  await page.getByLabel("Обновить список").click();
+  await invalidation;
+  releaseList();
+  await page.locator(".dialog-trace").getByText(/Содержимое этой записи очищено/).waitFor();
+  assert.equal(await page.locator(".entry[aria-expanded=true] .dialogue-preview").innerText(),
+    "Содержимое очищено");
+  await page.unroute("**/api/dialogues?*");
+  await page.unroute(avatarDetailRoute);
   await navigate(page, "Медиа");
   await page.getByLabel("Тип материала", { exact: true }).selectOption("photo");
   await page.getByText("Готово", { exact: true }).first().waitFor();
@@ -806,6 +831,23 @@ async function openSettingsSection(page, title) {
   await findSetting.fill("Имя собеседницы");
   const searchName = page.locator("label[data-field=display_name] input");
   const savedName = await searchName.inputValue();
+  await searchName.fill("   ");
+  await findSetting.fill("Модель");
+  await page.getByRole("button", { name: "Сохранить настройки" }).click();
+  await page.locator("label[data-field=display_name] input:focus:invalid").waitFor({timeout:3000});
+  assert.equal(await findSetting.inputValue(), "");
+  await searchName.fill(savedName);
+  for (const key of ["persona", "participant_summary_prompt"]) {
+    const textarea = page.locator("label[data-field=" + key + "] textarea");
+    const original = await textarea.inputValue();
+    await findSetting.fill(key);
+    await textarea.fill("   ");
+    await findSetting.fill("Фото");
+    await page.getByRole("button", { name: "Сохранить настройки" }).click();
+    await page.locator("label[data-field=" + key + "] textarea:focus:invalid").waitFor({timeout:3000});
+    assert.equal(await findSetting.inputValue(), "");
+    await textarea.fill(original);
+  }
   await searchName.fill("Тест поиска");
   await findSetting.fill("");
   await page.locator(".settings-save-bar .rt-SegmentedControlItem").last().click();

@@ -33,6 +33,13 @@ export function SettingsSection({
 // Native validation cannot focus an input inside a collapsed details element.
 // Reveal all ancestors first, including nested advanced settings, then report.
 export function revealInvalidField(form: HTMLFormElement): boolean {
+  for (const field of form.querySelectorAll<
+    HTMLInputElement | HTMLTextAreaElement
+  >(
+    'textarea[required], input[required]:not([type]), input[type="text"][required]',
+  )) {
+    field.setCustomValidity(field.value.trim() ? "" : "Введите текст.");
+  }
   const invalid = Array.from(
     form.querySelectorAll<
       HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement

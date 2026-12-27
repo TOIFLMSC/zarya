@@ -347,6 +347,12 @@ function Panel({ session, onExit }: { session: Session; onExit: () => void }) {
   );
   useLayoutEffect(() => {
     if (!form.current) return;
+    for (const field of form.current.querySelectorAll<
+      HTMLInputElement | HTMLTextAreaElement
+    >("input:invalid,textarea:invalid")) {
+      if (field.validity.customError && field.value.trim())
+        field.setCustomValidity("");
+    }
     const needle = term.trim().toLocaleLowerCase();
     for (const label of form.current.querySelectorAll<HTMLLabelElement>(
       "label[data-field]",

@@ -176,6 +176,9 @@ export function DialoguePanel({
   const [test, setTest] = useState<DialogDetail | null>(null);
   const trace = useRef<HTMLDivElement>(null);
   const sequence = useRef(0);
+  // The list and inspector poll independently. Never let an older read restore
+  // the text of a run whose sources have already been cleared.
+  const cleared = useRef(new Set<number>());
   useEffect(() => {
     if (!detail || detail.id !== selected || !trace.current) return;
     const box = trace.current.getBoundingClientRect();
@@ -212,7 +215,17 @@ export function DialoguePanel({
               )
             : await api<DialogList>(`dialogues?scope=${scope}&page=${page}`);
         if (active) {
-          setList(result);
+          for (const item of result.items) {
+            if (item.invalidated) cleared.current.add(item.id);
+          }
+          setList({
+            ...result,
+            items: result.items.map((item) =>
+              cleared.current.has(item.id)
+                ? { ...item, input: null, invalidated: true }
+                : item,
+            ),
+          });
           setError("");
         }
       } catch (e) {
@@ -245,12 +258,13 @@ export function DialoguePanel({
     if (selected === null) return;
     let loading = false;
     async function load() {
+      if (loading) return;
+      loading = true;
       try {
-        if (loading) return;
-        loading = true;
         const result = await api<DialogDetail>(`dialogues/${selected}`);
         if (seq === sequence.current) {
           if (result.snapshot.invalidated) {
+            cleared.current.add(result.id);
             setList(
               (previous) =>
                 previous && {
@@ -264,6 +278,12 @@ export function DialoguePanel({
             );
             setPaid(false);
             setTest(null);
+          }
+          if (!result.snapshot.invalidated && cleared.current.has(result.id)) {
+            setDetail(null);
+            setTest(null);
+            setPaid(false);
+            return;
           }
           setDetail(result);
           setDetailError("");
@@ -327,7 +347,7 @@ export function DialoguePanel({
         csrf,
       );
       if (seq === sequence.current) {
-        setTest(result);
+        if (!cleared.current.has(detail.id)) setTest(result);
         setPaid(false);
       }
     } catch (e) {
