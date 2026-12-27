@@ -40,6 +40,27 @@ const countStates: Record<string, string> = {
 const number = (n: number | null | undefined) =>
   n == null ? "Неизвестно" : n.toLocaleString("ru-RU");
 
+export function ContextBudgetWarning({ budget }: { budget?: ContextBudget }) {
+  if (!budget) return null;
+  const stopped = budget.decision === "blocked";
+  return (
+    <>
+      {stopped && (
+        <p className="notice error">
+          Запрос генерации не отправлен. Обязательный контекст не сокращался для
+          подгонки под лимит.
+        </p>
+      )}
+      {budget.state === "provider_overflow" && (
+        <p className="notice error">
+          Запрос генерации был отправлен, но API отклонил его. Автоматического
+          платного повторения нет.
+        </p>
+      )}
+    </>
+  );
+}
+
 export function ContextBudgetDiagnostics({
   budget,
   recorded,
@@ -53,7 +74,6 @@ export function ContextBudgetDiagnostics({
         Проверка вместимости для этой операции не сохранена.
       </p>
     );
-  const stopped = budget.decision === "blocked";
   const sections = new Map<
     string,
     { count: number; bytes: number | null; estimate: number }
@@ -68,18 +88,6 @@ export function ContextBudgetDiagnostics({
   }
   return (
     <div>
-      {stopped && (
-        <p className="notice error">
-          Запрос генерации не отправлен. Обязательный контекст не сокращался для
-          подгонки под лимит.
-        </p>
-      )}
-      {budget.state === "provider_overflow" && (
-        <p className="notice error">
-          Запрос генерации был отправлен, но API отклонил его. Автоматического
-          платного повторения нет.
-        </p>
-      )}
       <details className="timing-diagnostics">
         <summary>
           Вместимость контекста · {states[budget.state] ?? budget.state}
@@ -161,12 +169,14 @@ export function ContextBudgetDiagnostics({
             <div className="context-message" key={kind}>
               <strong>{categories[kind] ?? kind}</strong>
               <p className="muted">
-                {kind.startsWith("recent_") || kind === "assistant_replies" || kind === "topic_context"
+                {kind.startsWith("recent_") ||
+                kind === "assistant_replies" ||
+                kind === "topic_context"
                   ? "Реплик"
                   : kind === "images"
                     ? "Изображений"
-                    : "Элементов"}: {s.count}{" "}
-                · ≈ {number(s.estimate)} токенов
+                    : "Элементов"}
+                : {s.count} · ≈ {number(s.estimate)} токенов
                 {s.bytes != null && ` · ${number(s.bytes)} байт текста`}
               </p>
             </div>

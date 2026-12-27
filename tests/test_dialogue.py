@@ -57,6 +57,35 @@ async def drain(engine):
             await engine.execute(work)
 
 
+async def test_dialogue_search_scope_pagination_and_invalidated_sources(tmp_path):
+    async with store_at(tmp_path) as store:
+        engine = DialogueEngine(store, FakeModel())
+        async with store.db.transaction() as conn:
+            for i in range(24):
+                snapshot = {
+                    "incoming": {"text": "Закрытый пример" if i == 21 else "Проверка"},
+                    "invalidated": i == 21,
+                }
+                await conn.execute(
+                    "INSERT INTO dialogue_runs(bot_id,chat_id,sender_id,message_id,trigger,"
+                    "state,snapshot,response,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        "999" if i < 23 else "888", "-42" if i == 22 else "42", "42",
+                        i + 1, "name", "rejected" if i in (0, 22) else "completed",
+                        json.dumps(snapshot), "Скрыто" if i == 21 else "Ответ", "2026-01-01",
+                    ),
+                )
+        page = await engine.listing(1, "private", "999", query="ПРОВЕРКА")
+        assert page["total"] == 21 and len(page["items"]) == 1
+        assert (await engine.listing(0, "all", "999", query="ответ"))["total"] == 22
+        for query in ("закрытый", "скрыто"):
+            assert not (await engine.listing(0, "all", "999", query=query))["items"]
+        errors = await engine.listing(0, "group", "999", query="проверка", errors_only=True)
+        assert errors["total"] == 1 and errors["items"][0]["chat_id"] == "-42"
+        assert (await engine.listing(0, "private", "999"))["items"][0]["input"] is None
+        assert not (await engine.listing(0, "all", None, query="ответ"))["items"]
+
+
 async def test_dialogue_keeps_message_data_out_of_instructions_and_tools(tmp_path):
     marker = "SYNTHETIC_MESSAGE_DATA"
     async with store_at(tmp_path) as store:
@@ -742,8 +771,15 @@ async def test_api_replay_auth_csrf_bot_scope_and_error_sanitized(tmp_path):
             assert (
                 await c.post("/api/dialogues/replay", json={"run_id": work["run_id"]})
             ).status_code == 403
+            assert (await c.post("/api/dialogues/search", json={})).status_code == 403
             c.headers["X-CSRF-Token"] = setup.json()["csrf"]
             data = (await c.get("/api/dialogues")).json()
+            search = "/api/dialogues/search"
+            assert (await c.post(search, json={"query": "ВОПРОС"})).json()["total"] == 1
+            for filters in ({"scope": "group"}, {"errors_only": True}, {"query": "%"}):
+                assert (await c.post(search, json=filters)).json()["total"] == 0
+            assert (await c.post(search, json={"run_id": work["run_id"]})).json() == data
+            assert (await c.post(search, json={"query": "a" * 121})).status_code == 422
             assert data["unknown_cost_calls"] == 1 and data["known_cost_usd"] is None
             assert (
                 await c.post("/api/dialogues/replay", json={"run_id": work["run_id"]})

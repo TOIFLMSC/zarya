@@ -54,12 +54,6 @@ export function TimingDiagnostics({ timing }: { timing: Timing }) {
   return (
     <section className="timing-diagnostics">
       <h3>Время ответа</h3>
-      <dl className="dialogue-metrics">
-        <div>
-          <dt>До первой части</dt>
-          <dd>{timingDuration(timing.stages.total_first_reply_ms)}</dd>
-        </div>
-      </dl>
       <p className="muted">{notes[timing.status]}</p>
       {timing.attempts > 1 && (
         <p className="muted">

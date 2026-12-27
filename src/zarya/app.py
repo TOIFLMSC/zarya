@@ -39,6 +39,7 @@ from zarya.models import (
     ConfigurationDecision,
     ConfigurationRollback,
     DeliveryDismiss,
+    DialogueSearch,
     GroupBehaviorUpdate,
     GroupMessageBatchesUpdate,
     LoginInput,
@@ -699,7 +700,7 @@ def create_app(
         scope: Literal["group", "private"], page: int = Query(default=0, ge=0, le=100000)
     ) -> dict[str, object]:
         if telegram.bot is None:
-            return {"items": [], "total": 0, "page": page, "bot_id": None}
+            return {"items": [], "total": 0, "pending": 0, "page": page, "bot_id": None}
         bot_id = current_bot()
         return {**await telegram_store.peers(bot_id, scope, page), "bot_id": bot_id}
 
@@ -744,6 +745,13 @@ def create_app(
     ) -> dict[str, object]:
         return await dialogue.listing(
             page, scope, str(telegram.bot["id"]) if telegram.bot else None
+        )
+
+    @app.post("/api/dialogues/search", dependencies=[Depends(authenticated)])
+    async def search_dialogues(body: DialogueSearch) -> dict[str, object]:
+        return await dialogue.listing(
+            body.page, body.scope, str(telegram.bot["id"]) if telegram.bot else None,
+            query=body.query.strip(), errors_only=body.errors_only, run_id=body.run_id,
         )
 
     @app.get("/api/memory", dependencies=[Depends(authenticated)])

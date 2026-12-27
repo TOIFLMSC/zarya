@@ -280,6 +280,7 @@ export function PilotPanel({
                 <dd>
                   {duration(data.summary.avg_latency_ms)} /{" "}
                   {duration(data.summary.p95_latency_ms)}
+                  <small> · N={data.summary.latency_samples}</small>
                 </dd>
               </div>
               <div>
