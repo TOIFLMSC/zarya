@@ -1442,13 +1442,15 @@ class TelegramStore:
 
     async def peers(self, bot_id: str, scope: str, page: int) -> dict[str, Any]:
         total = await self.db.one(
-            "SELECT COUNT(*) FROM telegram_access WHERE bot_id=? AND scope=?", (bot_id, scope)
+            "SELECT COUNT(*),COUNT(*) FILTER (WHERE state='pending') FROM telegram_access "
+            "WHERE bot_id=? AND scope=?", (bot_id, scope)
         )
         values = await self.db.all(
             "SELECT subject_id,title,username,state,version,updated_at,member_state,"
             "message_batches_enabled FROM "
             "telegram_access "
-            "WHERE bot_id=? AND scope=? ORDER BY updated_at DESC,subject_id LIMIT 20 OFFSET ?",
+            "WHERE bot_id=? AND scope=? ORDER BY (state='pending') DESC,"
+            "updated_at DESC,subject_id LIMIT 20 OFFSET ?",
             (bot_id, scope, page * 20),
         )
         return {
@@ -1472,6 +1474,7 @@ class TelegramStore:
                 for item in values
             ],
             "total": total[0],
+            "pending": total[1],
             "page": page,
         }
 

@@ -1,9 +1,29 @@
-import { useEffect, useId, useState, type PointerEvent } from "react";
-import { api, ApiError } from "./api";
+import {
+  useEffect,
+  useId,
+  useState,
+  type ReactNode,
+  type PointerEvent,
+} from "react";
+import { SegmentedControl } from "@radix-ui/themes";
+import {
+  ArrowRightIcon,
+  UpdateIcon,
+  PaperPlaneIcon,
+} from "@radix-ui/react-icons";
+import { DialogueRow } from "./DialoguePanel";
+import { states, type TelegramState } from "./TelegramPanel";
+import {
+  api,
+  ApiError,
+  type Snapshot,
+  type Status,
+  type DialogList,
+} from "./api";
 import "./overview-activity.css";
 
 const periods = [
-  { minutes: 30, label: "30 мин" },
+  { minutes: 30, label: "30 мин" },
   { minutes: 60, label: "1 ч" },
   { minutes: 180, label: "3 ч" },
   { minutes: 720, label: "12 ч" },
@@ -254,7 +274,15 @@ function ActivityChart({
               {partial(selected) && <span>Неполный интервал</span>}
             </>
           ) : total ? (
-            summary
+            <>
+              <span>
+                {summary} · {bucketMinutes} мин
+              </span>
+              <span>
+                Пик · {minuteLabel(points[values.indexOf(peak)].time)} ·{" "}
+                {count.format(peak)}
+              </span>
+            </>
           ) : (
             empty
           )}
@@ -286,16 +314,96 @@ function ActivityChart({
   );
 }
 
+const metrics = [
+  {
+    metric: "requests",
+    label: "Обращения",
+    title: "Обращения к Заре",
+    summary: "По времени поступления",
+    empty: "За выбранный период обращений не было",
+  },
+  {
+    metric: "attachments",
+    label: "Вложения",
+    title: "Обработанные вложения",
+    summary: "По времени завершения обработки",
+    empty: "За выбранный период вложений не обработано",
+  },
+  {
+    metric: "research_token_limits",
+    label: "Лимит исчерпан",
+    title: "Вызовы веб-поиска, исчерпавшие лимит",
+    summary: "Лимит выходных токенов включает токены рассуждений",
+    empty: "За выбранный период таких случаев нет",
+  },
+] as const;
+
+type Overview = {
+  telegram: TelegramState;
+  recent: DialogList;
+  pending: number;
+  status: Status;
+  snapshot: Snapshot;
+  updated: Date;
+};
+
 export function OverviewActivity({
   onUnauthorized,
+  onAccess,
+  onSettings,
+  onDialog,
+  portrait,
 }: {
+  portrait: ReactNode;
+  onAccess: () => void;
+  onSettings: () => void;
+  onDialog: (id: number | null) => void;
   onUnauthorized: () => void;
 }) {
   const [activity, setActivity] = useState<Activity | null>(null);
   const [period, setPeriod] = useState(60);
   const [failedPeriod, setFailedPeriod] = useState<number | null>(null);
   const [revision, setRevision] = useState(0);
-  const periodName = useId();
+  const [metric, setMetric] = useState(0);
+  const [data, setData] = useState<Overview | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    let timer: number;
+    async function refresh() {
+      try {
+        const [telegram, recent, access, status, snapshot] = await Promise.all([
+          api<TelegramState>("telegram"),
+          api<DialogList>("dialogues"),
+          api<{ pending: number }>("telegram/access?scope=private"),
+          api<Status>("status"),
+          api<Snapshot>("settings"),
+        ]);
+        if (!active) return;
+        setData({
+          telegram,
+          recent,
+          pending: access.pending,
+          status,
+          snapshot,
+          updated: new Date(),
+        });
+        setFailed(false);
+      } catch (cause) {
+        if (!active) return;
+        setData(null);
+        setFailed(true);
+        if (cause instanceof ApiError && cause.status === 401)
+          return onUnauthorized();
+      }
+      timer = window.setTimeout(refresh, 30000);
+    }
+    void refresh();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [revision, onUnauthorized]);
   useEffect(() => {
     let mounted = true;
     let timer: number | undefined;
@@ -329,130 +437,244 @@ export function OverviewActivity({
 
   const charts = activity?.period_minutes === period ? activity : null;
   const error = failedPeriod === period;
-  const timeframeId = `activity-period-${periodName}`;
-  const leader = activity?.leader;
+  const settings = data?.snapshot.settings;
+  const minutes = Math.floor((data?.status.uptime_seconds ?? 0) / 60);
+  const leader = error ? null : activity?.leader;
   const username = leader?.username ? `@${leader.username}` : null;
   return (
-    <section
-      className="overview-activity"
-      aria-labelledby="overview-activity-heading"
-    >
-      <div className="activity-heading">
-        <h2 id="overview-activity-heading">Активность Зари</h2>
-        <fieldset className="activity-period">
-          <legend className="activity-visually-hidden">Период графиков</legend>
-          {periods.map(({ minutes, label }) => (
-            <label key={minutes} className="activity-period-option">
-              <input
-                className="activity-visually-hidden"
-                type="radio"
-                name={timeframeId}
-                checked={period === minutes}
-                onChange={() => setPeriod(minutes)}
-              />
-              <span>{label}</span>
-            </label>
-          ))}
-        </fieldset>
-      </div>
-      {error && (
-        <div className="notice error activity-error" role="alert">
-          {charts
-            ? "Не удалось обновить активность. Показаны последние данные."
-            : "Не удалось загрузить активность."}{" "}
-          <button
-            type="button"
-            className="text-button"
-            onClick={() => setRevision((n) => n + 1)}
-          >
-            Повторить
+    <>
+      <div className="overview-actions">
+        <small>
+          {data?.updated.toLocaleString("ru-RU", {
+            day: "numeric",
+            month: "long",
+            hour: "2-digit",
+            minute: "2-digit",
+          })}
+        </small>
+        {!!data?.pending && (
+          <button className="primary" onClick={onAccess}>
+            <PaperPlaneIcon /> Заявки на доступ · {data.pending}
           </button>
-        </div>
-      )}
-      {!charts && !error && (
-        <p className="muted" role="status">
-          Загружаем активность…
+        )}
+        <button
+          aria-label="Обновить обзор"
+          onClick={() => setRevision((n) => n + 1)}
+        >
+          <UpdateIcon />
+        </button>
+      </div>
+      {failed && (
+        <p className="notice error" role="alert">
+          Не удалось обновить подключения и журнал.
         </p>
       )}
-      {charts && (
-        <div className="activity-chart-grid">
-          <ActivityChart
-            key={`requests-${period}`}
-            activity={charts}
-            metric="requests"
-            title="Обращения к Заре"
-            summary="По времени поступления"
-            empty="За выбранный период обращений не было"
-          />
-          <ActivityChart
-            key={`attachments-${period}`}
-            activity={charts}
-            metric="attachments"
-            title="Обработанные вложения"
-            summary="По времени завершения обработки"
-            empty="За выбранный период вложений не обработано"
-          />
-          <ActivityChart
-            key={`research-token-limits-${period}`}
-            activity={charts}
-            metric="research_token_limits"
-            title="Вызовы веб-поиска, исчерпавшие лимит"
-            summary="Лимит выходных токенов включает токены рассуждений"
-            empty="За выбранный период таких случаев не зафиксировано"
-          />
-        </div>
-      )}
-      {activity && (
+      <div className="dashboard">
         <section
-          className="activity-card activity-leader"
-          aria-labelledby="activity-leader-heading"
+          className="card overview-activity"
+          aria-labelledby="overview-activity-heading"
         >
-          <div className="activity-leader-heading">
-            <h3 id="activity-leader-heading">Самый активный собеседник</h3>
-            <span>За последние 24 часа</span>
+          <div className="activity-heading">
+            <h2 id="overview-activity-heading">Активность</h2>
+            <SegmentedControl.Root
+              aria-label="Период графиков"
+              value={String(period)}
+              onValueChange={(value) => setPeriod(Number(value))}
+            >
+              {periods.map(({ minutes, label }) => (
+                <SegmentedControl.Item key={minutes} value={String(minutes)}>
+                  {label}
+                </SegmentedControl.Item>
+              ))}
+            </SegmentedControl.Root>
           </div>
-          {leader ? (
-            <div className="activity-leader-row">
-              <div className="activity-leader-person">
-                <strong>{username ?? leader.name ?? "Участник"}</strong>
-                {!username && (
-                  <small>Имя пользователя в Telegram не указано</small>
-                )}
-              </div>
-              <dl className="activity-leader-metrics">
-                <div>
-                  <dt>Обращения</dt>
-                  <dd>{count.format(leader.requests)}</dd>
-                </div>
-                <div>
-                  <dt>Оценка расходов API</dt>
-                  <dd>
-                    {leader.cost_usd === null
-                      ? "Нет оценки"
-                      : usd(leader.cost_usd)}
-                  </dd>
-                  {leader.unknown_cost_calls > 0 && (
-                    <dd className="activity-cost-note">
-                      Вызовов без полной оценки —{" "}
-                      {count.format(leader.unknown_cost_calls)}
-                    </dd>
-                  )}
-                  {leader.unassigned_calls > 0 && (
-                    <dd className="activity-cost-note">
-                      Вызовов с неясной привязкой —{" "}
-                      {count.format(leader.unassigned_calls)}
-                    </dd>
-                  )}
-                </div>
-              </dl>
+          {error && (
+            <div className="notice error activity-error" role="alert">
+              {charts
+                ? "Не удалось обновить активность. Показаны последние данные."
+                : "Не удалось загрузить активность."}{" "}
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => setRevision((n) => n + 1)}
+              >
+                Повторить
+              </button>
             </div>
-          ) : (
-            <p className="muted activity-empty">
-              За последние 24 часа обращений не было.
+          )}
+          {!charts && !error && (
+            <p className="muted" role="status">
+              Загружаем активность…
             </p>
           )}
+          {charts && (
+            <>
+              <div className="metric-tabs">
+                {metrics.map(({ metric: key, label, title }, i) => (
+                  <button
+                    key={key}
+                    aria-pressed={i === metric}
+                    title={title}
+                    onClick={() => setMetric(i)}
+                  >
+                    {label}
+                    <strong>
+                      {count.format(
+                        charts.minutes.reduce(
+                          (sum, point) => sum + point[key],
+                          0,
+                        ),
+                      )}
+                    </strong>
+                  </button>
+                ))}
+              </div>
+              <ActivityChart
+                key={metric + "-" + period}
+                activity={charts}
+                {...metrics[metric]}
+              />
+            </>
+          )}
         </section>
-      )}
-    </section>
+        <section className="card profile">
+          <div className="profile-art">
+            {portrait}
+            <div>
+              <h2>Заря</h2>
+              <small>
+                {settings?.model
+                  .replace("gpt-", "GPT-")
+                  .replace("-sol", " Sol")
+                  .replace("-luna", " Luna")}{" "}
+                · {settings?.reasoning}
+              </small>
+            </div>
+          </div>
+          <dl className="counts">
+            <div>
+              <dt>Приложение</dt>
+              <dd>
+                {data
+                  ? `${Math.floor(minutes / 60)} ч ${minutes % 60} мин`
+                  : "—"}
+              </dd>
+            </div>
+            <div>
+              <dt>
+                <button className="text-button" onClick={onAccess}>
+                  Telegram
+                </button>
+              </dt>
+              <dd
+                className={
+                  data?.telegram.state === "connected" && data.telegram.healthy
+                    ? "ok"
+                    : "muted"
+                }
+              >
+                {data
+                  ? (states[data.telegram.state] ?? data.telegram.state)
+                  : "—"}
+              </dd>
+            </div>
+            <div>
+              <dt>OpenAI</dt>
+              <dd>
+                {data
+                  ? data.status.integrations.openai === "configured"
+                    ? "Ключ задан"
+                    : "Нет ключа"
+                  : "—"}
+              </dd>
+            </div>
+          </dl>
+          <div className="profile-end">
+            <button className="text-button" onClick={onSettings}>
+              Настройки <ArrowRightIcon />
+            </button>
+            <details>
+              <summary>Версии</summary>
+              {data && (
+                <small>
+                  {data.status.database.engine} · схема{" "}
+                  {data.status.database.schema_version} · настройки{" "}
+                  {data.snapshot.version}
+                </small>
+              )}
+            </details>
+          </div>
+        </section>
+        <section className="card recent">
+          <div className="list-title">
+            <h2>Последние диалоги</h2>
+            <button className="text-button" onClick={() => onDialog(null)}>
+              Весь журнал <ArrowRightIcon />
+            </button>
+          </div>
+          {data?.recent.items.slice(0, 3).map((item) => (
+            <DialogueRow
+              key={item.id}
+              item={item}
+              onClick={() => onDialog(item.id)}
+            />
+          ))}
+          {data?.recent.total === 0 && (
+            <p className="muted">Диалогов пока нет</p>
+          )}
+        </section>
+        {activity && !error && (
+          <section
+            className="card activity-card activity-leader"
+            aria-labelledby="activity-leader-heading"
+          >
+            <div className="activity-leader-heading">
+              <h3 id="activity-leader-heading">Самый активный</h3>
+              <span>За последние 24 часа</span>
+            </div>
+            {leader ? (
+              <div className="activity-leader-row">
+                <div className="activity-leader-person">
+                  <strong>{username ?? leader.name ?? "Участник"}</strong>
+                  {!username && (
+                    <small>Имя пользователя в Telegram не указано</small>
+                  )}
+                </div>
+                <dl className="activity-leader-metrics">
+                  <div>
+                    <dt>Обращения</dt>
+                    <dd>{count.format(leader.requests)}</dd>
+                  </div>
+                  <div>
+                    <dt>Оценка расходов API</dt>
+                    <dd>
+                      {leader.cost_usd === null
+                        ? "Нет оценки"
+                        : usd(leader.cost_usd)}
+                    </dd>
+                    {leader.unknown_cost_calls > 0 && (
+                      <dd className="activity-cost-note">
+                        Вызовов без полной оценки —{" "}
+                        {count.format(leader.unknown_cost_calls)}
+                      </dd>
+                    )}
+                    {leader.unassigned_calls > 0 && (
+                      <dd className="activity-cost-note">
+                        Вызовов с неясной привязкой —{" "}
+                        {count.format(leader.unassigned_calls)}
+                      </dd>
+                    )}
+                  </div>
+                </dl>
+              </div>
+            ) : (
+              <p className="muted activity-empty">
+                За последние 24 часа обращений не было.
+              </p>
+            )}
+          </section>
+        )}
+      </div>
+    </>
   );
 }

@@ -9,6 +9,8 @@ from datetime import datetime
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, get_args
 
+import aiosqlite
+
 from zarya import (
     behavior,
     context_budget,
@@ -2252,22 +2254,61 @@ class DialogueEngine:
             ]
         return data
 
-    async def listing(self, page: int, scope: str, bot_id: str | None) -> dict[str, Any]:
-        condition = " WHERE bot_id=?" if bot_id else " WHERE 0"
-        args: tuple[object, ...] = (bot_id,) if bot_id else ()
+    async def listing(
+        self, page: int, scope: str, bot_id: str | None, *,
+        query: str = "", errors_only: bool = False, run_id: int | None = None,
+    ) -> dict[str, Any]:
+        condition = " WHERE r.bot_id=?"
+        args: tuple[object, ...] = (bot_id,)
+        if run_id is not None:
+            condition += " AND r.id=?"
+            args += (run_id,)
         if scope != "all":
             condition += " AND " + (
-                "chat_id LIKE '-%'" if scope == "group" else "chat_id NOT LIKE '-%'"
+                "r.chat_id LIKE '-%'" if scope == "group" else "r.chat_id NOT LIKE '-%'"
             )
-        values = await self.db.all(
-            "SELECT id,chat_id,thread_id,trigger,state,created_at,mode,"
-            "json_extract(snapshot,'$.incoming.text'),"
-            "COALESCE(json_extract(snapshot,'$.invalidated'),0) FROM dialogue_runs"
-            + condition
-            + " ORDER BY id DESC LIMIT 20 OFFSET ?",
-            args + (page * 20,),
+        title = (
+            "(SELECT a.title FROM telegram_access a WHERE a.bot_id=r.bot_id "
+            "AND a.scope=CASE WHEN r.chat_id LIKE '-%' THEN 'group' ELSE 'private' END "
+            "AND a.subject_id=r.chat_id AND a.state='approved')"
         )
-        total = await self.db.one("SELECT COUNT(*) FROM dialogue_runs" + condition, args)
+        failed = (
+            "EXISTS(SELECT 1 FROM outbox o WHERE o.job_id=r.job_id AND o.state='failed')"
+        )
+        if errors_only:
+            condition += f" AND (r.state IN ('rejected','invalid','failed') OR {failed})"
+        if query:
+            condition += (
+                " AND (r.chat_id=? OR CAST(r.id AS TEXT)=? OR instr(fold(" + title + "),?) "
+                "OR (NOT COALESCE(json_extract(r.snapshot,'$.invalidated'),0) AND "
+                "(instr(fold(r.response),?) OR "
+                "instr(fold(json_extract(r.snapshot,'$.incoming.text')),?) OR "
+                "EXISTS(SELECT 1 FROM json_each(r.snapshot,'$.current_messages') m "
+                "WHERE instr(fold(json_extract(m.value,'$.text')),?)))))"
+            )
+            args += (query, query) + (query.casefold(),) * 4
+        source = " FROM dialogue_runs r" + condition
+        select = (
+            "SELECT r.id,r.chat_id,r.thread_id,r.trigger,r.state,r.created_at,r.mode,"
+            f"{title},{failed},json_extract(r.snapshot,'$.incoming.text'),"
+            "COALESCE(json_extract(r.snapshot,'$.invalidated'),0)"
+            + source + " ORDER BY r.id DESC LIMIT 20 OFFSET ?"
+        )
+        count = "SELECT COUNT(*)" + source
+        if query or errors_only:
+            # A substring scan must not occupy the dialogue worker's shared read lock.
+            async with aiosqlite.connect(self.db.path) as reader:
+                await reader.execute("PRAGMA query_only=ON")
+                await reader.create_function("fold", 1, lambda v: str(v or "").casefold())
+                await reader.execute("BEGIN")
+                values = [tuple(row) for row in await reader.execute_fetchall(
+                    select, args + (page * 20,)
+                )]
+                async with reader.execute(count, args) as cursor:
+                    total = tuple(await cursor.fetchone() or (0,))
+        else:
+            values = await self.db.all(select, args + (page * 20,))
+            total = await self.db.one(count, args)
         cost = await self.db.one(
             "SELECT SUM(m.cost_usd),SUM(CASE WHEN m.cost_usd IS NULL THEN 1 "
             "ELSE 0 END) FROM model_calls m JOIN dialogue_runs r ON r.id=m.run_id "
@@ -2286,10 +2327,12 @@ class DialogueEngine:
                             "state",
                             "created_at",
                             "mode",
+                            "chat_title",
+                            "delivery_failed",
                             "input",
                             "invalidated",
                         ),
-                        p[:-1] + (bool(p[-1]),),
+                        p[:-3] + (bool(p[-3]), None if p[-1] else p[-2], bool(p[-1])),
                         strict=True,
                     )
                 )

@@ -180,7 +180,9 @@ export type DialogItem = {
   state: string;
   created_at: string;
   mode: string;
-  input: string;
+  input: string | null;
+  chat_title?: string | null;
+  delivery_failed?: boolean;
   invalidated?: boolean;
 };
 export type DialogList = {

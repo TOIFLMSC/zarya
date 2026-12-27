@@ -123,8 +123,26 @@ async function openSettingsSection(page, title) {
   await page.getByText("Выключена · Требуется подключение", { exact: true }).waitFor();
   await navigate(page, "Обзор");
   assert.equal(await page.getByText(/Перенос на VPS|Локальный режим|ЭТАП 09/).count(), 0);
-  await page.getByText("Настройки сохранены", { exact: true }).waitFor();
-  await page.locator(".portrait-panel img").evaluate((img) => img.decode());
+  await page.locator(".profile-end").getByText("Версии").click();
+  await page.locator(".profile-end").getByText(/схема.*настройки/).waitFor();
+  const period = page.locator(".activity-heading button");
+  await period.first().click();
+  await page.keyboard.press("ArrowRight");
+  await period.nth(1).evaluate(b => { if (b !== document.activeElement) throw Error("Period focus"); });
+  await page.keyboard.press("Space");
+  await page.locator('.activity-heading button[data-state="on"]').filter({hasText:"1 ч"}).waitFor();
+  for (const width of [375, 403, 428, 472, 768, 1280, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    assert.deepEqual(await period.evaluateAll(buttons => buttons.map(b => {
+      const text = b.querySelector(".rt-SegmentedControlItemLabelActive");
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      return range.getClientRects().length === 1 && text.scrollWidth <= b.clientWidth;
+    })), [true,true,true,true,true]);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  }
+  await page.setViewportSize({width:1440,height:1000});
+  await page.locator(".profile-art img").evaluate((img) => img.decode());
   await page.screenshot({
     path: path.join(output, "overview.png"),
     fullPage: true,
@@ -143,6 +161,7 @@ async function openSettingsSection(page, title) {
   await page.setViewportSize({ width: 1440, height: 1000 });
   await navigate(page, "Telegram и доступ");
   await page.getByText("Тестовый собеседник", { exact: true }).waitFor();
+  page.once("dialog", dialog => dialog.accept());
   await page.getByRole("button", { name: /^Разрешить:/ }).click();
   await page.getByText("Разрешён", { exact: true }).waitFor();
   await page.screenshot({
@@ -154,6 +173,7 @@ async function openSettingsSection(page, title) {
   await page.getByText("Отозван", { exact: true }).waitFor();
   await page.getByRole("button", { name: "Группы", exact: true }).click();
   await page.getByText("Тестовая группа друзей", { exact: true }).waitFor();
+  page.once("dialog", dialog => dialog.accept());
   await page.getByRole("button", { name: /^Разрешить:/ }).click();
   await page.getByText("Разрешён", { exact: true }).waitFor();
   const batches = page.getByRole("checkbox", { name: /^Серии сообщений в группе/ });
@@ -176,6 +196,12 @@ async function openSettingsSection(page, title) {
   await navigate(page, "Настройки");
   await navigate(page, "Диалоги");
   await page.getByText("Ответ готов", { exact: true }).waitFor();
+  const journalSearch = page.getByLabel("Поиск по журналу");
+  await journalSearch.fill("нет такого диалога 564487");
+  await journalSearch.press("Enter");
+  await page.getByText("Совпадений нет", { exact: true }).waitFor();
+  await journalSearch.fill("");
+  await page.locator("button.entry").first().waitFor();
   const avatarDetailRoute = /\/api\/dialogues\/\d+$/;
   await page.route(avatarDetailRoute, async (route) => {
     const response = await route.fetch();
@@ -227,11 +253,12 @@ async function openSettingsSection(page, title) {
     .locator(".dialog-item")
     .filter({ has: page.getByText("Ответ готов", { exact: true }) })
     .first()
-    .getByRole("button", { name: "Подробности", exact: true })
+    .locator("button.entry")
     .click();
   await page
-    .getByText("04 · Части ответа и доставка", { exact: true })
+    .getByText("Части ответа и доставка", { exact: true })
     .waitFor();
+  await page.getByText("Контекст и источники", { exact: true }).click();
   await page.getByText("Состав персональных окон", { exact: true }).click();
   await page.getByText(/Текущее сообщение входит в предел/).waitFor();
   await page.getByText("Хронология топика", { exact: true }).click();
@@ -385,10 +412,36 @@ async function openSettingsSection(page, title) {
   });
   await navigate(page, "Диалоги");
   await page.locator(".dialog-item").first()
-    .getByRole("button", { name: "Подробности", exact: true }).click();
+    .locator("button.entry").click();
   await page.getByText("Цитата копируется напрямую.", { exact: false }).waitFor();
+  await page.getByText("Модель и расход", { exact: true }).click();
   await page.getByText("Без вызова модели", { exact: true }).waitFor();
   assert.equal(await page.getByRole("button", { name: "Новый запрос к модели (платно)", exact: true }).isDisabled(), true);
+  await page.unroute(avatarDetailRoute);
+  // Hold the previous listing until a newer detail poll has reported invalidation.
+  let releaseList;
+  const gate = new Promise(resolve => { releaseList = resolve; });
+  await page.route("**/api/dialogues?*", async route => {
+    const response = await route.fetch();
+    await gate;
+    await route.fulfill({response});
+  });
+  await page.route(avatarDetailRoute, async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    body.snapshot.invalidated = true;
+    body.response = null;
+    body.snapshot.incoming.text = "";
+    await route.fulfill({response, json:body});
+  });
+  const invalidation = page.waitForResponse(avatarDetailRoute);
+  await page.getByLabel("Обновить список").click();
+  await invalidation;
+  releaseList();
+  await page.locator(".dialog-trace").getByText(/Содержимое этой записи очищено/).waitFor();
+  assert.equal(await page.locator(".entry[aria-expanded=true] .dialogue-preview").innerText(),
+    "Содержимое очищено");
+  await page.unroute("**/api/dialogues?*");
   await page.unroute(avatarDetailRoute);
   await navigate(page, "Медиа");
   await page.getByLabel("Тип материала", { exact: true }).selectOption("photo");
@@ -774,6 +827,34 @@ async function openSettingsSection(page, title) {
   );
   await page.setViewportSize({ width: 1440, height: 1000 });
   await navigate(page, "Настройки");
+  const findSetting = page.getByLabel("Найти настройку");
+  await findSetting.fill("Имя собеседницы");
+  const searchName = page.locator("label[data-field=display_name] input");
+  const savedName = await searchName.inputValue();
+  await searchName.fill("   ");
+  await findSetting.fill("Модель");
+  await page.getByRole("button", { name: "Сохранить настройки" }).click();
+  await page.locator("label[data-field=display_name] input:focus:invalid").waitFor({timeout:3000});
+  assert.equal(await findSetting.inputValue(), "");
+  await searchName.fill(savedName);
+  for (const key of ["persona", "participant_summary_prompt"]) {
+    const textarea = page.locator("label[data-field=" + key + "] textarea");
+    const original = await textarea.inputValue();
+    await findSetting.fill(key);
+    await textarea.fill("   ");
+    await findSetting.fill("Фото");
+    await page.getByRole("button", { name: "Сохранить настройки" }).click();
+    await page.locator("label[data-field=" + key + "] textarea:focus:invalid").waitFor({timeout:3000});
+    assert.equal(await findSetting.inputValue(), "");
+    await textarea.fill(original);
+  }
+  await searchName.fill("Тест поиска");
+  await findSetting.fill("");
+  await page.locator(".settings-save-bar .rt-SegmentedControlItem").last().click();
+  assert.equal(await page.locator("label[data-field]:visible").count(), 1);
+  page.once("dialog", dialog => dialog.accept());
+  await page.locator(".settings-save-bar").getByText("Отменить", {exact:true}).click();
+  assert.equal(await searchName.inputValue(), savedName);
   await openSettingsSection(page, "Близкий человек");
   await openSettingsSection(page, "Память");
   assert.equal(await page.getByLabel("Подбор долговременной памяти").inputValue(), "shadow");
@@ -1167,9 +1248,10 @@ async function openSettingsSection(page, title) {
   assert.equal(budgetReady, true);
   await page.setViewportSize({ width: 1440, height: 1000 });
   await navigate(page, "Диалоги");
-  await page.locator(".dialog-item").first().getByRole("button", { name: "Подробности", exact: true }).click();
+  await page.locator(".dialog-item").first().locator("button.entry").click();
   const blocked = page.getByText(/Запрос генерации не отправлен/);
   await blocked.waitFor();
+  await page.getByText("Контекст и источники", { exact: true }).click();
   await page.getByText(/^Вместимость контекста ·/).click();
   await page.getByText("2 000 000 токенов", { exact: true }).waitFor();
   await blocked.scrollIntoViewIfNeeded();

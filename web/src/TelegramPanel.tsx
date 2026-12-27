@@ -11,12 +11,13 @@ type Peer = {
   message_batches_enabled: boolean | null;
 };
 type Peers = {
+  pending: number;
   items: Peer[];
   total: number;
   page: number;
   bot_id: string | null;
 };
-type TelegramState = {
+export type TelegramState = {
   state: string;
   error: string | null;
   healthy: boolean;
@@ -36,7 +37,7 @@ type TelegramState = {
     }[];
   } | null;
 };
-const states: Record<string, string> = {
+export const states: Record<string, string> = {
   not_configured: "Токен не настроен",
   dev_disabled: "Telegram выключен в режиме разработки",
   waiting_admin: "Ожидает настройки администратора",
@@ -160,13 +161,12 @@ export function TelegramPanel({
   }, [scope, page, revision]);
   async function decide(peer: Peer, next: string) {
     if (!peers?.bot_id) return;
-    if (
-      next === "revoked" &&
-      !window.confirm(
-        "Отозвать доступ и отменить ожидающие ответы? Уже начатая отправка может завершиться.",
-      )
-    )
-      return;
+    const action = next === "approved" ? "Разрешить доступ" : next === "rejected"
+      ? "Отклонить заявку" : "Отозвать доступ и отменить ожидающие ответы";
+    const recipient = (scope === "group" ? "Группа" : "Личный чат") +
+      " · " + peer.title + " · ID " + peer.id;
+    if (!window.confirm(action + "?\n" + recipient + (next === "revoked"
+        ? "\nУже начатая отправка может завершиться." : ""))) return;
     setBusy(true);
     setError("");
     setMessage("");
@@ -333,7 +333,7 @@ export function TelegramPanel({
       <section className="access-section" aria-labelledby="access-title">
         <div className="access-heading">
           <h2 id="access-title">Кому можно общаться с Зарёй</h2>
-          <span className="muted">Записей: {peers?.total ?? 0}</span>
+          <span className="muted">К решению · {peers?.pending ?? "—"} из {peers?.total ?? "—"}</span>
         </div>
         <div
           className="scope-buttons"

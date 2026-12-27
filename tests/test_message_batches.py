@@ -222,6 +222,9 @@ async def test_fast_questions_are_both_current_and_target_their_own_replies(tmp_
         assert len(model.calls) == 1
         body = json.loads(model.calls[0]["input"])
         assert [m["message_id"] for m in body["current_messages"]] == [2, 3]
+        for question in ("два плюс два", "КАКОГО ЦВЕТА НЕБО"):
+            matches = await dialogue.listing(0, "all", "999", query=question)
+            assert [item["id"] for item in matches["items"]] == [work["run_id"]]
         assert "current_message" not in body
         assert not ({2, 3} & {m["message_id"] for m in body["recent_chat"]})
         first = await delivery(store)

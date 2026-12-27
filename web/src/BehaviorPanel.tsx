@@ -425,6 +425,16 @@ export function BehaviorPanel({
                   </select>
                 </label>
                 <label>
+                  Вероятность проверки уместности
+                  <input type="range" min={0} max={100} step={1} value={group.chance_percent}
+                    aria-valuetext={group.chance_percent + "%"}
+                    onChange={(e) => {
+                      setPolicy({ ...group, chance_percent: Number(e.target.value) });
+                      setNotice("");
+                    }} />
+                  <small>Заря может промолчать и после проверки.</small>
+                </label>
+                <label>
                   Шанс инициативы, %
                   <input
                     type="number"

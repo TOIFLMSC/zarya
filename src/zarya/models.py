@@ -134,6 +134,14 @@ class DeliveryDismiss(StrictModel):
     id: int = Field(ge=1)
 
 
+class DialogueSearch(StrictModel):
+    page: int = Field(default=0, ge=0, le=100000)
+    scope: Literal["all", "group", "private"] = "all"
+    query: str = Field(default="", max_length=120)
+    errors_only: bool = False
+    run_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
+
+
 class ReplayInput(StrictModel):
     run_id: int = Field(ge=1)
     mode: Literal["recorded", "paid"] = "recorded"
