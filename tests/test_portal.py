@@ -119,7 +119,7 @@ async def test_boundary_and_isolation(tmp_path):
         for secret in (
             LOGIN["password"],
             LOGIN["pin"],
-            browser.cookies[COOKIE],
+            browser.cookies[COOKIE + response.json()["device"]],
             browser.headers[WINDOW],
         ):
             assert secret not in repr(rows)
@@ -170,10 +170,10 @@ async def test_resume_lock_revoke_and_logout(tmp_path):
         assert (await second.get("/api/dialogues")).status_code == 401
         assert (await second.get("/access/state")).json()["mode"] == "login"
         assert (await first.get("/api/dialogues")).status_code == 200
-        token = first.cookies[COOKIE]
+        token = first.cookies[COOKIE + first_id]
         response = await first.post("/access/logout", json={"id": first_id})
         assert response.status_code == 200 and "set-cookie" not in response.headers
-        assert first.cookies[COOKIE] == token
+        assert first.cookies[COOKIE + first_id] == token
         assert (await first.post("/access/unlock", json=PIN)).status_code == 401
 
 
@@ -181,7 +181,7 @@ async def test_logout_after_restart_is_idempotent_and_uses_only_own_cookie(tmp_p
     async with running(tmp_path) as (app, first), client(app) as second:
         logout = {"id": (await login(first)).json()["device"]}
         await login(second)
-        token = first.cookies[COOKIE]
+        token = first.cookies[COOKIE + logout["id"]]
         device = next(
             d for d in (await first.get("/access/devices")).json() if not d["current"]
         )
@@ -196,7 +196,7 @@ async def test_logout_after_restart_is_idempotent_and_uses_only_own_cookie(tmp_p
         assert wrong.status_code == 200 and "set-cookie" not in wrong.headers
         response = await first.post("/access/logout", json=logout)
         assert response.status_code == 200 and "set-cookie" not in response.headers
-        assert first.cookies[COOKIE] == token
+        assert first.cookies[COOKIE + logout["id"]] == token
         first.headers.pop(WINDOW)
         assert (await first.post("/access/unlock", json=PIN)).status_code == 401
         for _ in range(2):
@@ -211,34 +211,81 @@ async def test_delayed_response_does_not_revoke_a_new_login_in_another_tab(tmp_p
     async with running(tmp_path) as (app, first), client(app) as second:
         old = await login(first)
         old_id = old.json()["device"]
-        old_cookie = first.cookies[COOKIE]
+        old_cookie = first.cookies[COOKIE + old_id]
         # The server commits revocation before the other tab logs in. Keep the old
         # response until the browser has already replaced its shared cookie.
         delayed = await first.post(f"/access/{action}", json={"id": old_id})
         assert delayed.status_code == 200
         assert (await first.get("/api/dialogues")).status_code == 401
         assert (await first.post("/access/unlock", json=PIN)).status_code == 401
-        second.cookies.set(COOKIE, old_cookie, domain=HOST)
+        second.cookies.set(COOKIE + old_id, old_cookie, domain=HOST)
         fresh = await login(second)
         assert fresh.json()["device"] != old_id
         assert "set-cookie" not in delayed.headers
         second.cookies.extract_cookies(delayed)
-        assert second.cookies[COOKIE] != old_cookie
-        first.cookies.set(COOKIE, second.cookies[COOKIE], domain=HOST)
+        new_name = COOKIE + fresh.json()["device"]
+        assert second.cookies[new_name] != old_cookie
+        first.cookies.set(new_name, second.cookies[new_name], domain=HOST)
         first.headers.pop(WINDOW)
         retry = await first.post("/access/logout", json={"id": old_id})
         assert retry.status_code == 200
         assert "set-cookie" not in retry.headers
-        assert first.cookies[COOKIE] == second.cookies[COOKIE]
+        assert first.cookies[new_name] == second.cookies[new_name]
         assert (await first.get("/access/state")).json() == {"mode": "pin"}
         assert (await second.get("/api/dialogues")).status_code == 200
         assert (await first.post("/access/unlock", json=PIN)).status_code == 200
 
 
+@pytest.mark.parametrize("action", ["active", "unlock"])
+async def test_delayed_refresh_after_logout_and_login(tmp_path, action):
+    async with running(tmp_path) as (_, browser):
+        first = (await login(browser)).json()["device"]
+        response = await browser.post(f"/access/{action}", json=PIN if action == "unlock" else {})
+        assert response.status_code == 200
+        assert response.headers["set-cookie"].startswith(COOKIE + first + "=")
+        assert (await browser.post("/access/logout", json={"id": first})).status_code == 200
+        fresh = (await login(browser)).json()["device"]
+        assert fresh != first
+        browser.cookies.extract_cookies(response)
+        assert COOKIE + first in browser.cookies and COOKIE + fresh in browser.cookies
+        assert (await browser.get("/api/dialogues")).status_code == 200
+        assert (await browser.post("/access/logout", json={"id": fresh})).status_code == 200
+        assert (await browser.get("/access/state")).json() == {"mode": "login"}
+        assert (await browser.post("/access/unlock", json=PIN)).status_code == 401
+
+
+async def test_new_login_revokes_all_devices_presented_by_same_browser(tmp_path):
+    async with running(tmp_path) as (app, first), client(app) as second:
+        old = (await login(first)).json()["device"]
+        another = (await login(second)).json()["device"]
+        first.cookies.set(COOKIE + another, second.cookies[COOKIE + another], domain=HOST)
+        new = (await login(first)).json()["device"]
+        assert COOKIE + old not in first.cookies and COOKIE + another not in first.cookies
+        assert (await second.get("/api/dialogues")).status_code == 401
+        assert (await first.post("/access/logout", json={"id": new})).status_code == 200
+        assert (await first.get("/access/state")).json() == {"mode": "login"}
+
+
+@pytest.mark.parametrize("late_logout", [True, False])
+async def test_concurrent_first_logins_cannot_restore_earlier_device(tmp_path, late_logout):
+    async with running(tmp_path) as (app, first), client(app) as second:
+        delayed = await login(first)
+        old = delayed.json()["device"]
+        current = (await login(second)).json()["device"]
+        # The second login was sent before the first response set its cookie.
+        second.cookies.extract_cookies(delayed)
+        if late_logout:
+            await second.post("/access/logout", json={"id": old})
+            assert (await second.get("/api/dialogues")).status_code == 200
+        assert (await second.post("/access/logout", json={"id": current})).status_code == 200
+        assert (await second.get("/access/state")).json() == {"mode": "login"}
+        assert (await first.post("/access/unlock", json=PIN)).status_code == 401
+
+
 async def test_auth_limits_and_rotation(tmp_path):
     async with running(tmp_path) as (app, browser):
-        await login(browser)
-        old = browser.cookies[COOKIE]
+        name = COOKIE + (await login(browser)).json()["device"]
+        old = browser.cookies[name]
         for _ in range(5):
             assert (await browser.post("/access/unlock", json={"pin": "999999"})).status_code == 401
         assert (await browser.get("/access/state")).json()["mode"] == "login"
@@ -252,7 +299,7 @@ async def test_auth_limits_and_rotation(tmp_path):
         assert await app.state.db.one("SELECT count(*) FROM portal_attempts") == (10,)
     await configure(tmp_path, Credentials(**LOGIN))
     async with running(tmp_path, setup=False) as (_, browser):
-        browser.cookies.set(COOKIE, old)
+        browser.cookies.set(name, old)
         assert (await browser.get("/access/state")).json()["mode"] == "login"
         (tmp_path / KEY_FILE).unlink()
         assert (await browser.post("/access/login", json=LOGIN)).status_code == 503
@@ -348,8 +395,9 @@ async def test_listener(tmp_path):
         headers={"Host": HOST},
         trust_env=False,
     ) as browser:
-        async with app.router.lifespan_context(app):
-            assert (await browser.get("/")).text == "shell"
-            assert (await browser.get("/healthz")).status_code == 404
+        for _ in range(2):
+            async with app.router.lifespan_context(app):
+                assert (await browser.get("/")).text == "shell"
+                assert (await browser.get("/healthz")).status_code == 404
         with pytest.raises(httpx.ConnectError):
             await browser.get("/")

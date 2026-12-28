@@ -19,7 +19,7 @@ from zarya.backup import MARKER
 from zarya.database import Database
 from zarya.security import Sessions, bootstrap_token, hash_password, verify_password
 
-COOKIE = "__Host-zarya-device"
+COOKIE = "__Host-zarya-device-"
 TRUST = 30 * 86400
 KEY_FILE = "portal-token.txt"
 
@@ -91,6 +91,37 @@ class PortalAuth:
         self.windows: dict[str, str] = {}
         self.auth_lock = asyncio.Lock()
 
+    async def select_cookie(self, cookies: dict[str, str]) -> str:
+        # A delayed response can restore a revoked cookie alongside the current one.
+        # The database, rather than the browser's header order, selects the latest login.
+        if not cookies:
+            return ""
+        hashes = tuple(Sessions.key(token) for token in cookies.values())
+        placeholders = ",".join("?" for _ in hashes)
+        rows = await self.db.all(
+            f"SELECT id,token_hash FROM portal_devices WHERE token_hash IN ({placeholders}) "
+            "AND last_active>? ORDER BY rowid DESC",
+            (*hashes, time.time() - TRUST),
+        )
+        valid: list[tuple[str, str]] = []
+        for device, digest in rows:
+            token = cookies.get(COOKIE + device, "")
+            if Sessions.key(token) == digest:
+                valid.append((device, token))
+        if not valid:
+            return ""
+        if len(valid) > 1:
+            # Concurrent first logins can both arrive before either cookie is visible.
+            # Do not let logout of the newer login uncover an older valid device.
+            async with self.db.transaction() as c:
+                await c.executemany(
+                    "DELETE FROM portal_devices WHERE id=? AND token_hash=?",
+                    [(device, Sessions.key(token)) for device, token in valid[1:]],
+                )
+                previous = {device for device, _ in valid[1:]}
+                self.windows = {k: w for k, w in self.windows.items() if w not in previous}
+        return valid[0][1]
+
     async def device(self, token: str) -> str | None:
         row = await self.db.one(
             "SELECT id FROM portal_devices WHERE token_hash=? AND last_active>?",
@@ -113,7 +144,9 @@ class PortalAuth:
         self.windows[Sessions.key(grant)] = device
         return grant
 
-    async def authenticate(self, token: str, data: Pin, agent: str) -> tuple[str, str, str]:
+    async def authenticate(
+        self, token: str, data: Pin, agent: str, cookies: dict[str, str]
+    ) -> tuple[str, str, str]:
         if self.auth_lock.locked():
             raise HTTPException(429)
         async with self.auth_lock:
@@ -154,8 +187,12 @@ class PortalAuth:
                 now = time.time()
                 await c.execute("DELETE FROM portal_devices WHERE last_active<=?", (now - TRUST,))
                 if isinstance(data, Credentials):
-                    await c.execute(
-                        "DELETE FROM portal_devices WHERE token_hash=?", (Sessions.key(token),)
+                    await c.executemany(
+                        "DELETE FROM portal_devices WHERE id=? AND token_hash=?",
+                        [
+                            (name[len(COOKIE):], Sessions.key(value))
+                            for name, value in cookies.items()
+                        ],
                     )
                     device = secrets.token_urlsafe(16)
                     token = secrets.token_urlsafe(32)

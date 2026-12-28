@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import re
 import socket
 from collections.abc import AsyncIterator, Iterator
@@ -54,8 +55,10 @@ class DeviceTarget(BaseModel):
     id: str = Field(pattern=r"^[a-zA-Z0-9_-]{22}$")
 
 
-def trust(response: Response, token: str) -> Response:
-    response.set_cookie(COOKIE, token, max_age=TRUST, secure=True, httponly=True, samesite="strict")
+def trust(response: Response, device: str, token: str) -> Response:
+    response.set_cookie(
+        COOKIE + device, token, max_age=TRUST, secure=True, httponly=True, samesite="strict"
+    )
     return response
 
 
@@ -143,8 +146,18 @@ class Portal:
         else:
             raise HTTPException(404)
 
-        token = request.cookies.get(COOKIE, "")
+        cookies = {
+            name: value
+            for name, value in request.cookies.items()
+            if re.fullmatch(COOKIE + r"[a-zA-Z0-9_-]{22}", name)
+        }
         grant = h.get("x-zarya-window", "")
+        token = await self.auth.select_cookie(cookies)
+        if path == "/access/logout":
+            target = DeviceTarget.model_validate_json(body).id
+            await self.auth.logout(cookies.get(COOKIE + target, ""), target)
+            # A delayed response must not overwrite a new login in another tab.
+            return JSONResponse({})
         if path == "/access/state":
             mode = "pin" if await self.auth.device(token) else "login"
             if grant and mode == "pin":
@@ -154,14 +167,12 @@ class Portal:
         if path in ("/access/login", "/access/unlock"):
             data = (Credentials if path == "/access/login" else Pin).model_validate_json(body)
             agent = h.get("user-agent", "")
-            token, grant, device = await self.auth.authenticate(token, data, agent)
-            return trust(JSONResponse({"window": grant, "device": device}), token)
-
-        if path == "/access/logout":
-            target = DeviceTarget.model_validate_json(body).id
-            await self.auth.logout(token, target)
-            # A delayed response must not overwrite a new login in another tab.
-            return JSONResponse({})
+            token, grant, device = await self.auth.authenticate(token, data, agent, cookies)
+            response = JSONResponse({"window": grant, "device": device})
+            if isinstance(data, Credentials):
+                for stale in cookies:
+                    response.delete_cookie(stale, secure=True, httponly=True, samesite="strict")
+            return trust(response, device, token)
 
         device = await self.auth.require(token, grant)
         if path == "/access/lock":
@@ -173,7 +184,7 @@ class Portal:
             return JSONResponse({"window": self.auth.issue(device), "device": device})
         if path == "/access/active":
             await self.auth.active(device, grant)
-            return trust(JSONResponse({}), token)
+            return trust(JSONResponse({}), device, token)
         if path == "/access/revoke":
             target = DeviceTarget.model_validate_json(body).id
             await self.auth.revoke(device, target)
@@ -270,6 +281,8 @@ async def serve_portal(config: Config, portal: ASGIApp) -> AsyncIterator[None]:
         )
     )
     with socket.socket() as listener:
+        if os.name == "posix":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", config.portal_port))
         task = asyncio.create_task(server.serve(sockets=[listener]))
         try:
