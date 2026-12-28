@@ -1,0 +1,156 @@
+html[data-closed] #root {
+  visibility: hidden;
+}
+.login-card label,
+.portal label {
+  display: grid;
+  gap: 6px;
+  font-weight: 600;
+  min-width: 0;
+}
+.login-card label {
+  margin: 0 0 16px;
+}
+.login-card input,
+.portal input,
+.portal select {
+  min-height: 44px;
+  width: 100%;
+  min-width: 0;
+  font-size: 16px;
+  font-weight: 400;
+  border: 1px solid var(--field-border);
+  border-radius: var(--radius-control);
+  padding: 8px 12px;
+  color: var(--text);
+  background: var(--surface);
+}
+.login-card input[name="pin"] {
+  letter-spacing: 0.35em;
+}
+[role="alert"] {
+  color: var(--error);
+  margin: 12px 0;
+}
+.portal {
+  width: min(100%, 900px);
+  padding: 24px;
+  margin: auto;
+  overflow-wrap: anywhere;
+}
+.portal header,
+.portal nav,
+.portal .device {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+}
+.portal nav {
+  margin: 24px 0;
+  gap: 6px;
+}
+.portal nav button {
+  flex: 1;
+  padding-inline: 8px;
+}
+.portal nav [aria-current] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.portal section {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  padding: 24px;
+  background: var(--surface);
+}
+.portal h1 {
+  font-size: 26px;
+}
+.portal h2 {
+  font-size: 19px;
+}
+.portal section > button + h1 {
+  margin-top: 24px;
+}
+.portal .search {
+  display: grid;
+  grid-template-columns: 2fr 1fr auto;
+  align-items: end;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.portal .entry {
+  display: grid;
+  width: 100%;
+  text-align: left;
+  padding: 14px 12px;
+  font-weight: 400;
+  margin-bottom: 8px;
+}
+.portal .entry span:last-child {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.portal .message {
+  white-space: pre-wrap;
+}
+.portal .device {
+  padding: 16px 0;
+  border-top: 1px solid var(--border);
+}
+.portal .totals {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  margin: 16px 0;
+  gap: 12px;
+}
+.portal .totals div {
+  background: var(--surface-soft);
+  padding: 12px;
+  border-radius: var(--radius-control);
+}
+.portal .totals strong {
+  display: block;
+  font-size: 28px;
+  color: var(--accent);
+}
+.portal table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 14px;
+}
+.portal td,
+.portal th {
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--border);
+}
+@media (max-width: 600px) {
+  .login-wrap {
+    padding: 16px;
+  }
+  .login-card,
+  .portal section {
+    padding: 20px;
+  }
+  .portal {
+    padding: 12px;
+  }
+  .portal .search {
+    grid-template-columns: 1fr;
+  }
+  .portal .brand {
+    font-size: 24px;
+    gap: 8px;
+  }
+  .portal nav button {
+    font-size: 14px;
+  }
+  .portal .totals div {
+    padding: 8px;
+  }
+}

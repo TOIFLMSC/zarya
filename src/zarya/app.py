@@ -60,6 +60,7 @@ from zarya.obsidian import ObsidianBridge
 from zarya.openai_adapter import ModelAdapter, OpenAIAdapter, SpeechAdapter
 from zarya.operations import Operations
 from zarya.photos import PhotoEngine
+from zarya.portal import Portal, serve_portal
 from zarya.prompts import DEFAULT_PROMPTS, MAX_BYTES, PromptBundle, _unique
 from zarya.research import ResearchEngine
 from zarya.research_fetch import Fetcher
@@ -176,7 +177,7 @@ def create_app(
         vpn = VpnBridge(db, config.vpn_source, config.vpn_token)
     prompts = DEFAULT_PROMPTS
     if db.path.is_file():
-        with sqlite3.connect(f"file:{db.path.as_posix()}?mode=ro", uri=True) as c:
+        with sqlite3.connect(db.path.resolve().as_uri() + "?mode=ro", uri=True) as c:
             exists = c.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='configuration_releases'"
             ).fetchone()
@@ -250,6 +251,7 @@ def create_app(
         telegram_store, config.obsidian_file or config.data_dir / "obsidian.local.json"
     )
     sessions = Sessions(config.session_seconds)
+    portal = Portal(config, dialogue, telegram)
     auth_lock = asyncio.Lock()
     attempts: deque[float] = deque()
     setup_path = config.data_dir / "bootstrap-token.txt"
@@ -278,14 +280,16 @@ def create_app(
                     setup_secret = bootstrap_token(setup_path)
                 else:
                     remove_bootstrap_file()
-                started = time.monotonic()
-                ready = True
-                telegram.start()
-                obsidian.start()
-                configuration_bridge.start()
-                yield
+                async with serve_portal(config, portal):
+                    started = time.monotonic()
+                    ready = True
+                    telegram.start()
+                    obsidian.start()
+                    configuration_bridge.start()
+                    yield
             finally:
                 ready = False
+                portal.auth.windows.clear()
                 sessions.values.clear()
                 await configuration_bridge.stop()
                 await obsidian.stop()
@@ -297,6 +301,7 @@ def create_app(
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LocalBoundary, config=config, vpn=vpn)
     app.state.db = db
+    app.state.portal = portal
     app.state.sessions = sessions
     app.state.telegram = telegram
     app.state.telegram_store = telegram_store

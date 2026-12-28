@@ -1,0 +1,232 @@
+"""Owner setup is offline. Only device trust survives an application restart."""
+
+import asyncio
+import getpass
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import sys
+import time
+from pathlib import Path
+
+from filelock import FileLock
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException
+
+from zarya.backup import MARKER
+from zarya.database import Database
+from zarya.security import Sessions, bootstrap_token, hash_password, verify_password
+
+COOKIE = "__Host-zarya-device"
+TRUST = 30 * 86400
+KEY_FILE = "portal-token.txt"
+
+
+class Pin(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    pin: str = Field(pattern=r"^[0-9]{6}$")
+
+
+class Credentials(Pin):
+    login: str = Field(min_length=1, max_length=96, pattern=r"^\S+$")
+    password: str = Field(min_length=14, max_length=512)
+
+
+def keyed_pin(key: str, pin: str) -> str:
+    return hmac.digest(key.encode(), pin.encode(), hashlib.sha256).hex()
+
+
+async def configure(data_dir: Path, credentials: Credentials) -> None:
+    await asyncio.to_thread(data_dir.mkdir, parents=True, exist_ok=True)
+    with FileLock(data_dir / "instance.lock", timeout=0):
+        if (data_dir / MARKER).exists():
+            raise ValueError("Копия в карантине")
+        key = bootstrap_token(data_dir / KEY_FILE)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", key):
+            raise ValueError("Неверный ключ PIN")
+        password_hash = await asyncio.to_thread(hash_password, credentials.password)
+        pin_hash = await asyncio.to_thread(hash_password, keyed_pin(key, credentials.pin))
+        db = Database(data_dir / "zarya.sqlite3")
+        await db.open()
+        try:
+            async with db.transaction() as c:
+                await c.execute("DELETE FROM portal_devices")
+                await c.execute("DELETE FROM portal_attempts")
+                await c.execute(
+                    "INSERT OR REPLACE INTO portal_owner VALUES (1,?,?,?)",
+                    (credentials.login, password_hash, pin_hash),
+                )
+        finally:
+            await db.close()
+
+
+def main() -> None:
+    if len(sys.argv) != 1 or not sys.stdin.isatty() or not sys.stderr.isatty():
+        raise SystemExit("Используйте интерактивный терминал без аргументов")
+    path = Path(os.environ.get("ZARYA_DATA_DIR", Path(__file__).resolve().parents[2] / "data"))
+    print(f"Каталог данных: {path.resolve()}")
+    print("Настройка внешнего входа завершит все внешние сеансы.")
+    try:
+        login = input("Логин: ").strip()
+        password = getpass.getpass("Пароль (от 14 символов): ")
+        pin = getpass.getpass("PIN (6 цифр): ")
+        if password != getpass.getpass("Повторите пароль: ") or pin != getpass.getpass(
+            "Повторите PIN: "
+        ):
+            raise ValueError
+        credentials = Credentials(login=login, password=password, pin=pin)
+        asyncio.run(configure(path, credentials))
+    except (ValueError, OSError, EOFError, KeyboardInterrupt):
+        raise SystemExit(
+            "Настройка прервана. Проверьте ввод, каталог и остановку службы."
+        ) from None
+    print("Внешний вход настроен.")
+
+
+class PortalAuth:
+    def __init__(self, db: Database):
+        self.db = db
+        self.windows: dict[str, str] = {}
+        self.auth_lock = asyncio.Lock()
+
+    async def device(self, token: str) -> str | None:
+        row = await self.db.one(
+            "SELECT id FROM portal_devices WHERE token_hash=? AND last_active>?",
+            (Sessions.key(token), time.time() - TRUST),
+        )
+        return str(row[0]) if row else None
+
+    async def require(self, token: str, grant: str) -> str:
+        key = Sessions.key(grant)
+        window = self.windows.get(key)
+        device = await self.device(token)
+        if not window or window != device or self.windows.get(key) != window:
+            raise HTTPException(401)
+        return window
+
+    def issue(self, device: str) -> str:
+        if len(self.windows) >= 64:
+            self.windows.pop(next(iter(self.windows)))
+        grant = secrets.token_urlsafe(32)
+        self.windows[Sessions.key(grant)] = device
+        return grant
+
+    async def authenticate(self, token: str, data: Pin, agent: str) -> tuple[str, str, str]:
+        if self.auth_lock.locked():
+            raise HTTPException(429)
+        async with self.auth_lock:
+            device = await self.device(token)
+            if not isinstance(data, Credentials) and not device:
+                raise HTTPException(401)
+            async with self.db.transaction() as c:
+                now = time.time()
+                await c.execute("DELETE FROM portal_attempts WHERE at<=?", (now - 60,))
+                attempts = await c.execute_fetchall("SELECT count(*) FROM portal_attempts")
+                if next(iter(attempts))[0] >= 10:
+                    raise HTTPException(429)
+                await c.execute("INSERT INTO portal_attempts VALUES (?)", (now,))
+            owner = await self.db.one(
+                "SELECT login,password_hash,pin_hash FROM portal_owner WHERE id=1"
+            )
+            if not owner:
+                raise HTTPException(401)
+            key = await asyncio.to_thread(
+                (self.db.path.parent / KEY_FILE).read_text, encoding="utf-8"
+            )
+            key = key.strip()
+            valid = await asyncio.to_thread(verify_password, keyed_pin(key, data.pin), owner[2])
+            if isinstance(data, Credentials):
+                password_ok = await asyncio.to_thread(verify_password, data.password, owner[1])
+                valid &= password_ok and hmac.compare_digest(data.login.encode(), owner[0].encode())
+            if not valid:
+                if device and not isinstance(data, Credentials):
+                    async with self.db.transaction() as c:
+                        await c.execute(
+                            "UPDATE portal_devices SET failures=failures+1 WHERE id=?", (device,)
+                        )
+                        await c.execute(
+                            "DELETE FROM portal_devices WHERE id=? AND failures>=5", (device,)
+                        )
+                raise HTTPException(401)
+            async with self.db.transaction() as c:
+                now = time.time()
+                await c.execute("DELETE FROM portal_devices WHERE last_active<=?", (now - TRUST,))
+                if isinstance(data, Credentials):
+                    await c.execute(
+                        "DELETE FROM portal_devices WHERE token_hash=?", (Sessions.key(token),)
+                    )
+                    device = secrets.token_urlsafe(16)
+                    token = secrets.token_urlsafe(32)
+                    name = next(
+                        (
+                            s
+                            for s in ("iPad", "iPhone", "Android", "Windows", "Macintosh", "Linux")
+                            if s in agent
+                        ),
+                        "Браузер",
+                    )
+                    await c.execute(
+                        "INSERT INTO portal_devices VALUES (?,?,?,?,0)",
+                        (device, Sessions.key(token), name, now),
+                    )
+                else:
+                    result = await c.execute(
+                        "UPDATE portal_devices SET last_active=?,failures=0 WHERE id=?",
+                        (now, device),
+                    )
+                    if not result.rowcount:
+                        raise HTTPException(401)
+            assert device
+            return token, self.issue(device), device
+
+    async def active(self, device: str, grant: str) -> None:
+        async with self.db.transaction() as c:
+            now = time.time()
+            key = Sessions.key(grant)
+            window = self.windows.get(key)
+            if window != device:
+                raise HTTPException(401)
+            result = await c.execute(
+                "UPDATE portal_devices SET last_active=? WHERE id=? AND last_active>?",
+                (now, device, now - TRUST),
+            )
+            if not result.rowcount:
+                raise HTTPException(401)
+
+    async def devices(self, device: str) -> list[dict[str, object]]:
+        rows = await self.db.all(
+            "SELECT id,name,last_active FROM portal_devices WHERE last_active>? "
+            "ORDER BY last_active DESC",
+            (time.time() - TRUST,),
+        )
+        return [
+            {"id": row[0], "name": row[1], "last_active": row[2], "current": row[0] == device}
+            for row in rows
+        ]
+
+    async def logout(self, token: str, expected: str) -> None:
+        # The device cookie survives a restart even when its window grants are gone.
+        async with self.db.transaction() as c:
+            result = await c.execute(
+                "DELETE FROM portal_devices WHERE token_hash=? AND id=?",
+                (Sessions.key(token), expected),
+            )
+            if result.rowcount:
+                self.windows = {k: w for k, w in self.windows.items() if w != expected}
+
+    async def revoke(self, device: str, target: str) -> None:
+        async with self.db.transaction() as c:
+            result = await c.execute(
+                "DELETE FROM portal_devices WHERE id=? AND EXISTS "
+                "(SELECT 1 FROM portal_devices WHERE id=? AND last_active>?)",
+                (target, device, time.time() - TRUST),
+            )
+            if not result.rowcount:
+                raise HTTPException(401)
+            self.windows = {k: w for k, w in self.windows.items() if w != target}
+
+
+if __name__ == "__main__":
+    main()

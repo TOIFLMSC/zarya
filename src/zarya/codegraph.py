@@ -82,6 +82,7 @@ EXACT_FILES = {
     "templates/pull-cd/workflow.yml",
     "uv.lock",
     "web/index.html",
+    "web/portal.html",
     "web/package.json",
     "web/pnpm-lock.yaml",
     "web/pnpm-workspace.yaml",

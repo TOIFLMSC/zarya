@@ -191,6 +191,17 @@ def restore(source: Path, target: Path) -> dict[str, Any]:
             shutil.copyfile(source / name, stage / name)
         (stage / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         verify(stage)
+        # Keep the original snapshot exact for release promotion. Only the verified
+        # recovery copy loses external trust, before leaving the temporary directory.
+        db = sqlite3.connect(stage / "zarya.sqlite3")
+        try:
+            db.execute("DELETE FROM portal_devices")
+            db.commit()
+        finally:
+            db.close()
+        manifest["files"]["zarya.sqlite3"] = fingerprint(stage / "zarya.sqlite3")
+        (stage / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        verify(stage)
         (stage / MARKER).write_text(
             json.dumps(
                 {

@@ -1,6 +1,13 @@
 import { defineConfig } from "vite";
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
+  build:
+    mode === "portal"
+      ? {
+          outDir: "dist/portal",
+          rollupOptions: { input: "portal.html" },
+        }
+      : {},
   server: {
     port: 5173,
     strictPort: true,
@@ -9,4 +16,4 @@ export default defineConfig({
       "/healthz": { target: "http://127.0.0.1:8787", changeOrigin: true },
     },
   },
-});
+}));

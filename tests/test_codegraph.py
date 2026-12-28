@@ -162,6 +162,7 @@ def test_no_private_folder_body_docstring_comment_or_constant_is_retained(tmp_pa
         "src/zarya/prompts.example.json",
         "src/zarya/e5_assets/private.py",
         "web/src/assets/zarya.ico",
+        "web/private.html",
     ):
         put(root, path, secret)
     put(
@@ -222,6 +223,8 @@ def test_public_development_files_participate_in_fresh_snapshots(tmp_path):
         "scripts/check-upgrade.py": "def check_upgrade(): pass\n",
         "pyproject.toml": "[project]\n",
         "web/vite.config.ts": "export const config = {};\n",
+        "web/index.html": "<title>Local</title>\n",
+        "web/portal.html": "<title>Portal</title>\n",
         "web/src/assets/theme.css": ":root { color: black; }\n",
     }
     for path, source in content.items():

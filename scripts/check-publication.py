@@ -77,6 +77,7 @@ DEV_AGENT_TEAM_FILES = {
 }
 WEB_FILES = {
     "index.html",
+    "portal.html",
     "package.json",
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
