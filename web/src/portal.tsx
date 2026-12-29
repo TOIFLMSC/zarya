@@ -35,14 +35,26 @@ function Brand() {
 
 function Login({ mode }: { mode: "login" | "pin" | "confirm" | "expired" }) {
   const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
   const [error, setError] = useState("");
   const first = useRef<HTMLInputElement>(null);
   useEffect(() => first.current?.focus(), []);
   const full = mode === "login" || mode === "expired";
+  function submitPin(event: FormEvent<HTMLInputElement>) {
+    const input = event.currentTarget;
+    if (!submitting.current && /^[0-9]{6}$/.test(input.value))
+      input.form?.requestSubmit();
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
+    if (submitting.current || !form.isConnected || document.hidden ||
+        document.documentElement.dataset.closed) return;
+    if (!full && !/^[0-9]{6}$/.test(first.current?.value ?? "")) return;
+    submitting.current = true;
     const values = Object.fromEntries(new FormData(form));
+    if (!full) form.reset();
     setBusy(true);
     setError("");
     try {
@@ -50,8 +62,9 @@ function Login({ mode }: { mode: "login" | "pin" | "confirm" | "expired" }) {
     } catch (error) {
       form.reset();
       setError(errorText(error));
-      setBusy(false);
       await check();
+      submitting.current = false;
+      setBusy(false);
       first.current?.focus();
     }
   }
@@ -106,8 +119,10 @@ function Login({ mode }: { mode: "login" | "pin" | "confirm" | "expired" }) {
               inputMode="numeric"
               autoComplete="off"
               required
-              maxLength={6}
               pattern="[0-9]{6}"
+              readOnly={busy}
+              onInput={submitPin}
+              onChange={submitPin}
             />
           </label>
         )}
