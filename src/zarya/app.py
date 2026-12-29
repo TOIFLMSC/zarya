@@ -13,6 +13,7 @@ from typing import Any, Literal
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from filelock import FileLock
 from pydantic import ValidationError
@@ -32,7 +33,7 @@ from zarya.graph import GraphRepository, GraphUnavailable, vault_zip
 from zarya.media import MediaEngine
 from zarya.media_library import listing as media_library_listing
 from zarya.media_logic import DIGEST_MEDIA_LIMIT, MEDIA_REQUEST_LIMIT
-from zarya.media_processing import MediaProcessor
+from zarya.media_processing import MAX_MEDIA_BYTES, MediaProcessor
 from zarya.memory import MemoryEngine
 from zarya.models import (
     AccessDecision,
@@ -51,6 +52,7 @@ from zarya.models import (
     PilotReview,
     PromptDraftUpdate,
     ReplayInput,
+    Settings,
     SettingsSnapshot,
     SettingsUpdate,
     SetupInput,
@@ -60,7 +62,7 @@ from zarya.obsidian import ObsidianBridge
 from zarya.openai_adapter import ModelAdapter, OpenAIAdapter, SpeechAdapter
 from zarya.operations import Operations
 from zarya.photos import PhotoEngine
-from zarya.portal import Portal, serve_portal
+from zarya.portal import PANEL_ACTIONS, PANEL_READ, Portal, serve_portal
 from zarya.prompts import DEFAULT_PROMPTS, MAX_BYTES, PromptBundle, _unique
 from zarya.research import ResearchEngine
 from zarya.research_fetch import Fetcher
@@ -325,6 +327,12 @@ def create_app(
         )
 
     async def authenticated(request: Request) -> None:
+        if (
+            request.scope.get("app") is portal.panel_app
+            and getattr(request.state, "panel_capability", None) is portal.panel_capability
+            and (request.method == "GET" or portal.permissions)
+        ):
+            return
         session = sessions.get(request.cookies.get(COOKIE, ""))
         if session is None:
             raise HTTPException(401, "Войдите в панель")
@@ -421,8 +429,48 @@ def create_app(
         return {"ok": True}
 
     @app.get("/api/settings", dependencies=[Depends(authenticated)])
-    async def get_settings() -> SettingsSnapshot:
-        return await db.settings()
+    async def get_settings(request: Request) -> SettingsSnapshot:
+        snapshot = await db.settings()
+        if request.scope.get("app") is portal.panel_app:
+            return snapshot.model_copy(update={"settings": panel_settings(snapshot.settings)})
+        return snapshot
+
+    owner_fields = {"owner_telegram_id", "owner_username", "owner_name"}
+    behavior_fields = {
+        "behavior_enabled", "reactions_enabled", "expressiveness", "emotional_max_parts",
+    }
+
+    def panel_settings(settings: Settings) -> Settings:
+        hidden = {}
+        if "settings" not in portal.permissions:
+            hidden.update({
+                "persona": "Доступно в локальной панели",
+                "participant_summary_prompt": "Доступно в локальной панели",
+            })
+        if "owner" not in portal.permissions:
+            hidden.update(dict.fromkeys(owner_fields, ""))
+        return settings.model_copy(update=hidden)
+
+    def permitted_settings(
+        current: Settings, incoming: Settings, *, masked: bool = True
+    ) -> Settings:
+        visible = (panel_settings(current) if masked else current).model_dump()
+        changes = {
+            key: value for key, value in incoming.model_dump().items() if value != visible[key]
+        }
+        permitted = set()
+        if "settings" in portal.permissions:
+            permitted.update(set(visible) - owner_fields - behavior_fields)
+        if "behavior" in portal.permissions:
+            permitted.update(behavior_fields)
+        if changes.get("dialogue_enabled") is False and "stop" not in portal.permissions:
+            raise HTTPException(403)
+        if "owner" in portal.permissions:
+            permitted.update(owner_fields)
+        if not changes.keys() <= permitted:
+            raise HTTPException(403)
+        # Only apply the visible delta. Never persist masked values as real settings.
+        return current.model_copy(update=changes)
 
     @app.get("/api/configuration", dependencies=[Depends(authenticated)])
     async def configuration_status(
@@ -459,9 +507,13 @@ def create_app(
             raise HTTPException(422, str(exc)) from None
 
     @app.get("/api/configuration/drafts/{draft_id}", dependencies=[Depends(authenticated)])
-    async def configuration_details(draft_id: str) -> dict[str, Any]:
+    async def configuration_details(request: Request, draft_id: str) -> dict[str, Any]:
         try:
-            return await configuration_bridge.details(draft_id)
+            detail = await configuration_bridge.details(draft_id)
+            if request.scope.get("app") is portal.panel_app and "owner" not in portal.permissions:
+                if any(n["path"] == "Владелец.md" for n in detail["nodes"]):
+                    raise HTTPException(403)
+            return detail
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from None
 
@@ -476,10 +528,16 @@ def create_app(
             ) from None
 
     @app.post("/api/configuration/drafts/{draft_id}", dependencies=[Depends(authenticated)])
-    async def configuration_decide(draft_id: str, body: ConfigurationDecision) -> dict[str, int]:
+    async def configuration_decide(
+        request: Request, draft_id: str, body: ConfigurationDecision
+    ) -> dict[str, int]:
+        def authorize(current: Settings, proposed: Settings) -> None:
+            permitted_settings(current, proposed, masked=False)
+
         try:
             version = await configuration_bridge.decide(
-                draft_id, body.action, body.expected_version, body.hash
+                draft_id, body.action, body.expected_version, body.hash,
+                authorize=authorize if request.scope.get("app") is portal.panel_app else None,
             )
             return {"version": version}
         except (ValueError, OSError, ConflictError):
@@ -488,17 +546,35 @@ def create_app(
             ) from None
 
     @app.post("/api/configuration/rollback", dependencies=[Depends(authenticated)])
-    async def configuration_rollback(body: ConfigurationRollback) -> dict[str, str]:
+    async def configuration_rollback(
+        request: Request, body: ConfigurationRollback
+    ) -> dict[str, str]:
+        def authorize(current: Settings, proposed: Settings) -> None:
+            permitted_settings(current, proposed, masked=False)
+
         try:
-            return {"id": await configuration_bridge.rollback(body.version, body.expected_version)}
+            draft_id = await configuration_bridge.rollback(
+                body.version, body.expected_version,
+                authorize=authorize if request.scope.get("app") is portal.panel_app else None,
+            )
+            return {"id": draft_id}
         except (ValueError, ConflictError):
             raise HTTPException(409, "Конфигурация изменилась или выпуск недоступен") from None
 
     @app.put("/api/settings", dependencies=[Depends(authenticated)])
-    async def save_settings(body: SettingsUpdate) -> SettingsSnapshot:
+    async def save_settings(request: Request, body: SettingsUpdate) -> SettingsSnapshot:
         try:
             async with telegram_store.gate:
-                result = await db.update_settings(body.expected_version, body.settings)
+                settings = body.settings
+                external = request.scope.get("app") is portal.panel_app
+                if external:
+                    current = await db.settings()
+                    if body.expected_version != current.version:
+                        raise HTTPException(409, "Настройки изменились. Обновите страницу.")
+                    settings = permitted_settings(current.settings, settings)
+                result = await db.update_settings(body.expected_version, settings)
+                if external:
+                    return result.model_copy(update={"settings": panel_settings(result.settings)})
                 return result
         except ConflictError as exc:
             raise HTTPException(
@@ -551,7 +627,10 @@ def create_app(
     preview_gate = asyncio.Lock()
 
     @app.post("/api/integrations/vpn-switcher/preview", dependencies=[Depends(authenticated)])
-    async def preview_integration(body: IntegrationPreview) -> dict[str, object]:
+    async def preview_integration(request: Request, body: IntegrationPreview) -> dict[str, object]:
+        permission = "notifications_paid" if body.style == "zarya" else "notifications"
+        if request.scope.get("app") is portal.panel_app and permission not in portal.permissions:
+            raise HTTPException(403)
         if preview_gate.locked():
             raise HTTPException(429, "Предыдущий пример ещё формируется.")
         async with preview_gate:
@@ -565,6 +644,7 @@ def create_app(
 
     @app.get("/api/behavior", dependencies=[Depends(authenticated)])
     async def get_behavior(
+        request: Request,
         scope: Literal["all", "private", "group"] = "all",
         chat_id: str | None = None,
         page: int = Query(default=0, ge=0, le=100000),
@@ -572,7 +652,11 @@ def create_app(
         snapshot = await db.settings()
         return {
             **await behavior.overview(behavior_bot(), scope, chat_id, page),
-            "settings": snapshot.settings.model_dump(),
+            "settings": (
+                panel_settings(snapshot.settings)
+                if request.scope.get("app") is portal.panel_app
+                else snapshot.settings
+            ).model_dump(),
             "settings_version": snapshot.version,
         }
 
@@ -598,7 +682,7 @@ def create_app(
         return {"ok": True}
 
     @app.post("/api/behavior/stop", dependencies=[Depends(authenticated)])
-    async def stop_behavior() -> dict[str, Any]:
+    async def stop_behavior(request: Request) -> dict[str, Any]:
         async with telegram_store.gate:
             current = await db.settings()
             saved = await db.update_settings(
@@ -614,7 +698,11 @@ def create_app(
                     "WHERE state='pending' AND job_id IN (SELECT job_id FROM model_calls)"
                 )
                 await conn.execute("DELETE FROM active_dialogues")
-        return {"settings": saved.settings.model_dump(), "version": saved.version}
+        settings = (
+            panel_settings(saved.settings)
+            if request.scope.get("app") is portal.panel_app else saved.settings
+        )
+        return {"settings": settings.model_dump(), "version": saved.version}
 
     @app.get("/api/overview/activity", dependencies=[Depends(authenticated)])
     async def activity(period: int = Query(default=60)) -> dict[str, Any]:
@@ -809,7 +897,15 @@ def create_app(
         )
 
     @app.post("/api/memory/facts/{fact_id}", dependencies=[Depends(authenticated)])
-    async def memory_mutation(fact_id: int, body: MemoryMutation) -> dict[str, bool]:
+    async def memory_mutation(
+        request: Request, fact_id: int, body: MemoryMutation
+    ) -> dict[str, bool]:
+        permission = {
+            "accept": "memory", "edit": "memory", "delete": "memory_delete",
+            "share": "memory_share", "unshare": "memory_share",
+        }[body.action]
+        if request.scope.get("app") is portal.panel_app and permission not in portal.permissions:
+            raise HTTPException(403)
         try:
             await memory.mutate(current_bot(body.bot_id), fact_id, body)
         except ConflictError as exc:
@@ -911,8 +1007,12 @@ def create_app(
         return await media.listing(current_bot(), scope, chat_id, page)
 
     @app.get("/api/media/{run_id}/frames/{index}", dependencies=[Depends(authenticated)])
-    async def media_frame(run_id: int, index: int) -> FileResponse:
+    async def media_frame(request: Request, run_id: int, index: int) -> FileResponse:
         path = await media.asset(run_id, index, current_bot())
+        if path is not None and request.scope.get("app") is portal.panel_app:
+            expected = media.directory / str(run_id) / f"frame-{index}.jpg"
+            if path != expected.absolute() or path.stat().st_size > 5 * 1024 * 1024:
+                raise HTTPException(404)
         if path is None:
             raise HTTPException(404, "Кадр недоступен")
         return FileResponse(path, media_type="image/jpeg")
@@ -926,28 +1026,40 @@ def create_app(
 
     @app.get("/api/research", dependencies=[Depends(authenticated)])
     async def research_list(
+        request: Request,
         page: int = Query(default=0, ge=0, le=100000),
         scope: Literal["all", "group", "private"] = "all",
         chat: str = Query(default="", max_length=20),
     ) -> dict[str, object]:
         return await research.listing(
-            str(telegram.bot["id"]) if telegram.bot else None, scope, chat, page
+            str(telegram.bot["id"]) if telegram.bot else None, scope, chat, page,
+            visible_only=request.scope.get("app") is portal.panel_app,
         )
 
     @app.get("/api/research/{research_id}", dependencies=[Depends(authenticated)])
-    async def research_details(research_id: int) -> dict[str, object]:
-        result = await research.details(research_id, current_bot())
+    async def research_details(request: Request, research_id: int) -> dict[str, object]:
+        result = await research.details(
+            research_id, current_bot(), visible_only=request.scope.get("app") is portal.panel_app,
+        )
         if not result:
             raise HTTPException(404, "Операция не найдена")
         return result
 
     @app.get("/api/photos/images/{item_id}", dependencies=[Depends(authenticated)])
-    async def photo_image(item_id: int) -> Response:
+    async def photo_image(request: Request, item_id: int) -> Response:
         asset = await photos.asset(item_id, current_bot())
         if not asset:
             raise HTTPException(
                 403, "Фото недоступно: проверьте разрешение чата и версию сообщения"
             )
+        if request.scope.get("app") is portal.panel_app:
+            path = asset[0]
+            if (
+                path.parent != photos.directory.absolute()
+                or not re.fullmatch(rf"{item_id}-[0-9a-f]{{64}}\.raw", path.name)
+                or path.stat().st_size > MAX_MEDIA_BYTES
+            ):
+                raise HTTPException(404)
         if not asset[0].is_file():
             raise HTTPException(404, "Исходник фото отсутствует")
         return FileResponse(asset[0], media_type=asset[1])
@@ -967,10 +1079,17 @@ def create_app(
         return result
 
     @app.post("/api/dialogues/replay", dependencies=[Depends(authenticated)])
-    async def replay_dialogue(body: ReplayInput) -> dict[str, object]:
+    async def replay_dialogue(request: Request, body: ReplayInput) -> dict[str, object]:
+        if request.scope.get("app") is portal.panel_app and body.mode not in portal.permissions:
+            raise HTTPException(403)
         original = await dialogue.details(body.run_id)
         if not original or original["bot_id"] != current_bot():
             raise HTTPException(404, "Операция не найдена")
+        if request.scope.get("app") is portal.panel_app and (
+            original["mode"] not in portal.panel_modes or original["state"] == "cancelled"
+            or original["snapshot"].get("invalidated")
+        ):
+            raise HTTPException(404)
         try:
             return await dialogue.replay(body.run_id, body.mode, body.expected_settings_version)
         except ValueError as exc:
@@ -995,4 +1114,17 @@ def create_app(
             )
         return FileResponse(config.web_dir / "index.html")
 
+    allowed = {("GET", path) for path in PANEL_READ}
+    allowed.update(
+        route for route, grants in PANEL_ACTIONS.items() if portal.permissions & grants
+    )
+    panel_routes = [
+        route for route in app.routes
+        if isinstance(route, APIRoute) and route.methods and len(route.methods) == 1
+        and (next(iter(route.methods)), route.path) in allowed
+    ]
+    actual = {(next(iter(route.methods)), route.path) for route in panel_routes if route.methods}
+    if actual != allowed:
+        raise RuntimeError("Несовместимый набор маршрутов внешней панели")
+    portal.panel_app.router.routes.extend(panel_routes)
     return app

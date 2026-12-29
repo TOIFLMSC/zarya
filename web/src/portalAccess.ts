@@ -1,14 +1,25 @@
+import type { MediaDetail, PhotoDetail } from "./api";
+
 type Mode = "login" | "pin" | "open";
 export type Access =
   Mode | "confirm" | "expired" | "loading" | "offline" | "pending";
 
 let grant = "";
+let csrf = "";
+let grants = new Set<string>();
+const images = new Map<string, string>();
+
+function clearImages() {
+  for (const url of images.values()) URL.revokeObjectURL(url);
+  images.clear();
+}
+let client: { script: string; style: string } | undefined;
 let device = "";
 let step: { id: string; window: string } | undefined;
 let expired = false;
 type Session = { window: string; device: string };
 let requests = new AbortController();
-let show: (mode: Access, revision: number) => void;
+let show: (mode: Access, revision: number) => void | false;
 let revision = 0;
 const resumeKey = "zarya.resume";
 const lockKey = "zarya.pendingLock";
@@ -54,7 +65,11 @@ async function send<T>(
 }
 
 function hide() {
+  csrf = "";
+  grants.clear();
+  client = undefined;
   document.documentElement.dataset.closed = "true";
+  document.getElementById("root")!.hidden = true;
   requests.abort();
   requests = new AbortController();
   revision++;
@@ -62,7 +77,8 @@ function hide() {
 
 function reveal(mode: Access) {
   if (document.hidden) return;
-  show(mode, revision);
+  if (show(mode, revision) === false) return;
+  document.getElementById("root")!.hidden = false;
   delete document.documentElement.dataset.closed;
 }
 
@@ -92,11 +108,17 @@ export async function check() {
   const version = revision;
   try {
     await flushLock();
-    const state = await send<{ mode: Mode }>("/access/state");
+    const state = await send<{ mode: Mode; csrf?: string; client?: typeof client; permissions?: string[] }>("/access/state");
     if (version !== revision) return;
     if (state.mode !== "login") step = undefined;
-    if (grant && state.mode === "open") reveal("open");
+    if (grant && state.mode === "open") {
+      csrf = state.csrf ?? "";
+      client = state.client;
+      grants = new Set(state.permissions);
+      reveal("open");
+    }
     else {
+      clearImages();
       grant = "";
       reveal(
         step
@@ -122,6 +144,7 @@ export async function check() {
 }
 
 export async function lock() {
+  clearImages();
   hide();
   sessionStorage.removeItem(resumeKey);
   if (grant) sessionStorage.setItem(lockKey, grant);
@@ -205,7 +228,114 @@ async function accept(result: Session, version: number) {
   }
   grant = result.window;
   device = result.device;
-  reveal("open");
+  await check();
+}
+
+// The shipped client uses /api/session and /api/logout, and sends all JSON
+// requests through fetch. Keep its bundle intact and bind only that transport
+// to the current portal window. No local admin session or cookie is created.
+export function mountClient() {
+  if (!client || !/^\/assets\/index-[\w-]+\.js$/.test(client.script) ||
+      !/^\/assets\/index-[\w-]+\.css$/.test(client.style)) {
+    throw new Error("Сборка панели недоступна");
+  }
+  const sendRequest = window.fetch.bind(window);
+  window.fetch = async (input, init) => {
+    if (typeof input !== "string" || !input.startsWith("/api/"))
+      return sendRequest(input, init);
+    const url = new URL(input, location.origin);
+    if (url.origin !== location.origin || !url.pathname.startsWith("/api/") ||
+        !grant || document.hidden || document.documentElement.dataset.closed)
+      return new Response(null, { status: 401 });
+    const method = init?.method ?? "GET";
+    if (url.pathname === "/api/session" && method === "GET")
+      return Response.json({ authenticated: true, setup_required: false, csrf });
+    if (url.pathname === "/api/logout" && method === "POST") {
+      await logout();
+      return Response.json({ ok: true });
+    }
+    const headers = new Headers(init?.headers);
+    headers.set("X-Zarya", "1");
+    headers.set("X-Zarya-Window", grant);
+    const version = revision;
+    const response = await sendRequest("/panel/" + url.pathname.slice(5) + url.search, {
+      ...init, headers, credentials: "same-origin", redirect: "error",
+      cache: "no-store", signal: requests.signal,
+    });
+    if (version !== revision) throw new DOMException("Панель закрыта", "AbortError");
+    if (response.status === 401) {
+      grant = "";
+      void check();
+    }
+    if (!response.ok && !response.headers.get("content-type")?.startsWith("application/json"))
+      return Response.json({ detail: "Действие недоступно" }, { status: response.status });
+    if (response.ok && method === "GET" &&
+        /^\/api\/(?:photos|media)\/[1-9][0-9]*$/.test(url.pathname)) {
+      const detail = await response.json() as PhotoDetail | MediaDetail;
+      const entries = "frames" in detail ? detail.frames : detail.items;
+      for (const entry of entries) {
+        const path = "url" in entry ? entry.url : entry.image_url;
+        if (!path) continue;
+        const image = grants.has("originals") ? await imageUrl(path, version) : null;
+        if ("url" in entry) entry.url = image ?? "";
+        else entry.image_url = image;
+      }
+      return Response.json(detail);
+    }
+    return response;
+  };
+  document.addEventListener("click", downloadVault, true);
+  for (const sheet of document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'))
+    sheet.disabled = true;
+  const style = document.createElement("link");
+  style.rel = "stylesheet";
+  style.href = client.style;
+  document.head.append(style);
+  const script = document.createElement("script");
+  script.type = "module";
+  script.src = client.script;
+  document.head.append(script);
+}
+
+async function imageUrl(path: string, version: number) {
+  if (!/^\/api\/(?:photos\/images\/[1-9][0-9]*|media\/[1-9][0-9]*\/frames\/[0-9]+)$/.test(path))
+    return null;
+  const existing = images.get(path);
+  if (existing) return existing;
+  const response = await fetch(path);
+  if (!response.ok || !/^image\/(jpeg|png|webp)$/.test(response.headers.get("Content-Type") ?? ""))
+    return null;
+  const blob = await response.blob();
+  if (version !== revision || !grant) return null;
+  const url = URL.createObjectURL(blob);
+  if (images.size >= 64) {
+    const oldest = images.keys().next().value;
+    if (oldest) {
+      URL.revokeObjectURL(images.get(oldest)!);
+      images.delete(oldest);
+    }
+  }
+  images.set(path, url);
+  return url;
+}
+
+async function downloadVault(event: MouseEvent) {
+  if (!(event.target instanceof Element)) return;
+  const link = event.target.closest("a");
+  const path = link?.getAttribute("href");
+  if (!path || !/^\/api\/memory\/chats\/-?[1-9][0-9]*\/graph\/vault$/.test(path)) return;
+  event.preventDefault();
+  const version = revision;
+  if (!grants.has("export")) return;
+  const response = await fetch(path);
+  if (!response.ok || response.headers.get("Content-Type") !== "application/zip") return;
+  const blob = await response.blob();
+  if (version !== revision || !grant) return;
+  const download = document.createElement("a");
+  download.href = URL.createObjectURL(blob);
+  download.download = "zarya-memory-vault.zip";
+  download.click();
+  window.setTimeout(() => URL.revokeObjectURL(download.href), 1000);
 }
 
 export async function api<T>(path: string, body?: object): Promise<T> {
@@ -226,6 +356,7 @@ export async function api<T>(path: string, body?: object): Promise<T> {
 }
 
 export async function logout() {
+  clearImages();
   hide();
   sessionStorage.removeItem(resumeKey);
   sessionStorage.setItem(logoutKey, device);
@@ -235,7 +366,7 @@ export async function logout() {
   await check();
 }
 
-export function start(set: (mode: Access, revision: number) => void) {
+export function start(set: (mode: Access, revision: number) => void | false) {
   show = set;
   const ticket = sessionStorage.getItem(resumeKey);
   sessionStorage.removeItem(resumeKey);

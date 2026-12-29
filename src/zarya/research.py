@@ -33,6 +33,7 @@ from zarya.research_intent import (
 from zarya.research_logic import (
     API_FEEDS,
     SEARCH_TOOL_LIMIT,
+    VISIBLE_RESEARCH,
     search_policy,
     trim_url,
     urls,
@@ -1430,8 +1431,11 @@ class ResearchEngine:
                 (bot,),
             )
 
-    async def listing(self, bot: str | None, scope: str, chat: str, page: int) -> dict[str, Any]:
-        where = "bot_id=?"
+    async def listing(
+        self, bot: str | None, scope: str, chat: str, page: int, *, visible_only: bool = False,
+    ) -> dict[str, Any]:
+        visibility = " AND id IN (" + VISIBLE_RESEARCH + ")" if visible_only else ""
+        where = "bot_id=?" + visibility
         args: tuple[object, ...] = (bot or "",)
         if scope != "all":
             where += " AND scope=?"
@@ -1447,7 +1451,8 @@ class ResearchEngine:
         )
         total = await self.db.one("SELECT COUNT(*) FROM research_runs WHERE " + where, args)
         chats = await self.db.all(
-            "SELECT DISTINCT chat_id,scope FROM research_runs WHERE bot_id=? ORDER BY chat_id",
+            "SELECT DISTINCT chat_id,scope FROM research_runs WHERE bot_id=?" + visibility
+            + " ORDER BY chat_id",
             (bot or "",),
         )
         settings = await self.db.settings()
@@ -1482,12 +1487,15 @@ class ResearchEngine:
             "bot_id": bot,
         }
 
-    async def details(self, research_id: int, bot: str) -> dict[str, Any] | None:
+    async def details(
+        self, research_id: int, bot: str, *, visible_only: bool = False,
+    ) -> dict[str, Any] | None:
+        visibility = " AND id IN (" + VISIBLE_RESEARCH + ")" if visible_only else ""
         run = await self.db.one(
             "SELECT "
             "id,chat_id,scope,state,mode,question,material,sources,result,actions,m"
             "odel,reasoning,created_at,error_code,job_id FROM research_runs WHERE "
-            "id=? AND bot_id=?",
+            "id=? AND bot_id=?" + visibility,
             (research_id, bot),
         )
         if not run:
@@ -1551,4 +1559,8 @@ class ResearchEngine:
         for call_data in data["calls"]:
             call_data["usage"] = json.loads(call_data["usage"]) if call_data["usage"] else None
         data["call"] = data["calls"][0] if data["calls"] else None
+        if visible_only and not await self.db.one(
+            VISIBLE_RESEARCH + " AND r.id=? AND r.bot_id=?", (research_id, bot)
+        ):
+            return None
         return data
