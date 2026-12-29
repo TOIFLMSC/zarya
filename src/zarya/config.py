@@ -20,6 +20,8 @@ class Config:
     vpn_source: str = ""
     vpn_token: str = field(default="", repr=False)
     group_history_offset: str = "+03:00"
+    portal_host: str = ""
+    portal_port: int = 18788
 
     @property
     def origins(self) -> set[str]:
@@ -57,4 +59,6 @@ class Config:
             if vpn_source and vpn_file.is_file()
             else "",
             group_history_offset=os.environ.get("ZARYA_HISTORY_UTC_OFFSET", "+03:00"),
+            portal_host=os.environ.get("ZARYA_PORTAL_HOST", ""),
+            portal_port=int(os.environ.get("ZARYA_PORTAL_PORT", "18788")),
         )
