@@ -637,6 +637,8 @@ def create_app(
             sample = sample_copy(body.sample)
             if body.style == "zarya":
                 settings = (await db.settings()).settings
+                if request.scope.get("app") is portal.panel_app:
+                    settings = panel_settings(settings)
                 sample = await vpn_copy.generate(
                     sample, settings, vpn_copy.clock() + WAIT_SECONDS, "vpn_preview", behavior_bot()
                 )

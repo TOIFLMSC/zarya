@@ -176,6 +176,19 @@ async def test_obsidian_edit_uses_registered_changes_without_paths(tmp_path):
         data = result.json()
         assert data["path"] is None and "path" not in data["changes"][0]
         assert "file_hash" not in data["changes"][0]
+        async with app.state.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE obsidian_changes SET reason=? WHERE id=?",
+                ("Запись изменилась после выгрузки", change["id"]),
+            )
+        result = await browser.get("/panel/obsidian")
+        assert result.json()["changes"][0]["reason"] == "Запись изменилась после выгрузки"
+        async with app.state.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE obsidian_changes SET reason=? WHERE id=?",
+                ("PRIVATE_CANARY", change["id"]),
+            )
+        assert "PRIVATE_CANARY" not in (await browser.get("/panel/obsidian")).text
         assert (await browser.post("/panel/obsidian/scan", json={})).status_code == 404
         path = "/panel/obsidian/changes/" + change["id"]
         assert (await browser.post(path, json={"action": "apply", "path": "x"})).status_code == 422
@@ -185,6 +198,27 @@ async def test_obsidian_edit_uses_registered_changes_without_paths(tmp_path):
         undo = "/panel/obsidian/history/" + result["history"][0]["id"] + "/undo"
         assert (await browser.post(undo, json={"operation_id": "a" * 36})).status_code == 200
         assert await app.state.db.one("SELECT text FROM memory_facts") == ("Любит Python",)
+
+
+async def test_notification_preview_respects_owner_permission(tmp_path, monkeypatch):
+    from zarya.vpn_copy import Copy, VpnCopy
+
+    async def generate(self, sample, settings, *args):
+        return Copy(settings.owner_name or "Общее обращение", sample.button)
+
+    monkeypatch.setattr(VpnCopy, "generate", generate)
+    async with running(tmp_path, permissions="notifications_paid") as (app, browser):
+        saved = await app.state.db.settings()
+        await app.state.db.update_settings(
+            saved.version, saved.settings.model_copy(update={"owner_name": "PRIVATE_CANARY"})
+        )
+        await login(browser)
+        browser.headers["X-CSRF-Token"] = (await browser.get("/access/state")).json()["csrf"]
+        response = await browser.post(
+            "/panel/integrations/vpn-switcher/preview", json={"sample": "status", "style": "zarya"}
+        )
+        assert response.status_code == 200
+        assert response.json()["text"] == "Общее обращение"
 
 
 async def test_password_step_is_bound_to_browser_and_consumed_once(tmp_path):

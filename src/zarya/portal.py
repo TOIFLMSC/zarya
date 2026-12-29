@@ -510,10 +510,17 @@ class Portal:
                     "origin", "can_undo",
                 }
                 for key in ("changes", "history"):
-                    result[key] = [
-                        {k: v for k, v in item.items() if k in fields}
-                        for item in result[key]
-                    ]
+                    records = []
+                    for item in result[key]:
+                        record = {k: v for k, v in item.items() if k in fields}
+                        if item.get("reason") in (
+                            "Служебные поля и автоматически созданные заметки менять нельзя",
+                            "Запись изменилась после выгрузки",
+                            "Текст должен содержать 1–500 символов; формат заметки повреждён",
+                        ):
+                            record["reason"] = item["reason"]
+                        records.append(record)
+                    result[key] = records
             return JSONResponse(result)
         return Response(bytes(data), media_type="application/json")
 

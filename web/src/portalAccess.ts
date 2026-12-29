@@ -422,6 +422,10 @@ export function start(set: (mode: Access, revision: number) => void | false) {
   });
   window.setInterval(() => {
     if (document.hidden || !grant) return;
+    if (document.documentElement.dataset.closed) {
+      void check();
+      return;
+    }
     const version = revision;
     void send<{ mode: Mode }>("/access/state")
       .then((state) => {
