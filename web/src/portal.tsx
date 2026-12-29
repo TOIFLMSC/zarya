@@ -5,6 +5,7 @@ import { Portrait } from "./Brand";
 import {
   api,
   check,
+  mountClient,
   lock,
   login,
   logout,
@@ -202,312 +203,62 @@ function Devices({ revision }: ReadProps) {
   );
 }
 
-type Activity = {
-  minutes: { time: number; requests: number; attachments: number }[];
-};
-
-function Overview({ revision }: ReadProps) {
-  const [period, setPeriod] = useState(60);
-  const [activity, setActivity] = useState<Activity>();
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let current = true;
-    setError("");
-    setActivity(undefined);
-    api<Activity>("/api/overview/activity?period=" + period)
-      .then((value) => {
-        if (current) setActivity(value);
-      })
-      .catch((e) => {
-        if (current) setError(errorText(e));
-      });
-    return () => {
-      current = false;
-    };
-  }, [period, revision]);
-  const points = activity?.minutes ?? [];
-  return (
-    <section>
-      <h1>Активность</h1>
-      <label>
-        Период
-        <select
-          value={period}
-          onChange={(e) => setPeriod(Number(e.target.value))}
-        >
-          <option value={30}>30 минут</option>
-          <option value={60}>1 час</option>
-          <option value={180}>3 часа</option>
-          <option value={720}>12 часов</option>
-          <option value={1440}>24 часа</option>
-        </select>
-      </label>
-      {error && <p role="alert">{error}</p>}
-      {activity && (
-        <>
-          <div className="totals">
-            <div>
-              Запросы
-              <strong>{points.reduce((sum, p) => sum + p.requests, 0)}</strong>
-            </div>
-            <div>
-              Вложения
-              <strong>
-                {points.reduce((sum, p) => sum + p.attachments, 0)}
-              </strong>
-            </div>
-          </div>
-          {points.some((p) => p.requests || p.attachments) && (
-            <table>
-              <thead>
-                <tr>
-                  <th>Время</th>
-                  <th>Запросы</th>
-                  <th>Вложения</th>
-                </tr>
-              </thead>
-              <tbody>
-                {points
-                  .filter((p) => p.requests || p.attachments)
-                  .reverse()
-                  .map((p) => (
-                    <tr key={p.time}>
-                      <td>{date(p.time)}</td>
-                      <td>{p.requests}</td>
-                      <td>{p.attachments}</td>
-                    </tr>
-                  ))}
-              </tbody>
-            </table>
-          )}
-        </>
-      )}
-    </section>
-  );
+function trackActivity() {
+  let last = 0;
+  function activity(event: Event) {
+    if (!event.isTrusted || document.hidden || Date.now() - last < 15_000)
+      return;
+    const target = event.target;
+    if (!(target instanceof Element) || !target.closest(".shell, .portal")) return;
+    if (event.type === "click" && !target.closest("button, input, select"))
+      return;
+    if (event instanceof KeyboardEvent) {
+      if (
+        event.repeat ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey
+      )
+        return;
+      if (
+        !target.closest("input, select, button") ||
+        !["Enter", " ", "ArrowUp", "ArrowDown"].includes(event.key)
+      )
+        return;
+    }
+    if (event.type === "wheel" || event.type === "touchmove") {
+      const page = document.scrollingElement;
+      if (!page || page.scrollHeight <= page.clientHeight) return;
+    }
+    last = Date.now();
+    void api("/access/active", {}).catch((error) => {
+      if (!(error instanceof DOMException && error.name === "AbortError"))
+        void check();
+    });
+  }
+  const events = [
+    "click",
+    "keydown",
+    "input",
+    "change",
+    "wheel",
+    "touchmove",
+  ];
+  for (const event of events)
+    document.addEventListener(event, activity, true);
 }
 
-type Item = {
-  id: number;
-  chat_title: string | null;
-  chat_id: string;
-  created_at: string;
-  input: string | null;
-};
-type Journal = { items: Item[]; total: number };
-type Detail = {
-  messages: string[];
-  response: string | null;
-  created_at: string;
-};
-
-function Dialogues({ revision }: ReadProps) {
-  const [filter, setFilter] = useState({ query: "", scope: "all", page: 0 });
-  const [list, setList] = useState<Journal>();
-  const [selected, setSelected] = useState<Item>();
-  const [detail, setDetail] = useState<Detail>();
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let current = true;
-    setError("");
-    if (selected) {
-      setDetail(undefined);
-      api<Detail>("/api/dialogues/" + selected.id)
-        .then((value) => {
-          if (current) setDetail(value);
-        })
-        .catch((e) => {
-          if (current) setError(errorText(e));
-        });
-    } else {
-      setList(undefined);
-      api<Journal>("/api/dialogues/search", filter)
-        .then((value) => {
-          if (current) setList(value);
-        })
-        .catch((e) => {
-          if (current) setError(errorText(e));
-        });
-    }
-    return () => {
-      current = false;
-    };
-  }, [filter, selected, revision]);
-  if (selected)
-    return (
-      <section>
-        <button onClick={() => setSelected(undefined)}>К журналу</button>
-        <h1>{selected.chat_title || selected.chat_id}</h1>
-        <p className="muted">{date(selected.created_at)}</p>
-        {error && <p role="alert">{error}</p>}
-        {detail && (
-          <>
-            <h2>Сообщения</h2>
-            {detail.messages.map((text, index) => (
-              <p key={index} className="message">
-                {text || "Без текста"}
-              </p>
-            ))}
-            <h2>Ответ Зари</h2>
-            <p className="message">{detail.response || "Нет ответа"}</p>
-          </>
-        )}
-      </section>
-    );
-  return (
-    <section>
-      <h1>Журнал диалогов</h1>
-      <form
-        className="search"
-        onSubmit={(event) => {
-          event.preventDefault();
-          const data = new FormData(event.currentTarget);
-          setFilter({
-            query: String(data.get("query")),
-            scope: String(data.get("scope")),
-            page: 0,
-          });
-        }}
-      >
-        <label>
-          Поиск
-          <input
-            type="search"
-            name="query"
-            maxLength={120}
-            defaultValue={filter.query}
-          />
-        </label>
-        <label>
-          Чаты
-          <select name="scope" defaultValue={filter.scope}>
-            <option value="all">Все</option>
-            <option value="group">Группы</option>
-            <option value="private">Личные</option>
-          </select>
-        </label>
-        <button className="primary">Найти</button>
-      </form>
-      {error && <p role="alert">{error}</p>}
-      {list && (
-        <>
-          {!list.items.length && <p className="muted">Диалогов нет</p>}
-          {list.items.map((item) => (
-            <button
-              className="entry"
-              key={item.id}
-              onClick={() => setSelected(item)}
-            >
-              <strong>{item.chat_title || item.chat_id}</strong>
-              <span className="muted">{date(item.created_at)}</span>
-              <span>{item.input || "Без текста"}</span>
-            </button>
-          ))}
-          {list.total > 20 && (
-            <div className="action-bar">
-              <button
-                disabled={filter.page === 0}
-                onClick={() => setFilter({ ...filter, page: filter.page - 1 })}
-              >
-                Назад
-              </button>
-              <span>
-                {filter.page + 1} из {Math.ceil(list.total / 20)}
-              </span>
-              <button
-                disabled={(filter.page + 1) * 20 >= list.total}
-                onClick={() => setFilter({ ...filter, page: filter.page + 1 })}
-              >
-                Далее
-              </button>
-            </div>
-          )}
-        </>
-      )}
-    </section>
-  );
-}
-
-function Panel({ revision }: ReadProps) {
-  const [tab, setTab] = useState("Обзор");
-  useEffect(() => {
-    let last = 0;
-    function activity(event: Event) {
-      if (!event.isTrusted || document.hidden || Date.now() - last < 15_000)
-        return;
-      const target = event.target;
-      if (!(target instanceof Element) || !target.closest(".portal")) return;
-      if (event.type === "click" && !target.closest("button, input, select"))
-        return;
-      if (event instanceof KeyboardEvent) {
-        if (
-          event.repeat ||
-          event.altKey ||
-          event.ctrlKey ||
-          event.metaKey ||
-          event.shiftKey
-        )
-          return;
-        if (
-          !target.closest("input, select, button") ||
-          !["Enter", " ", "ArrowUp", "ArrowDown"].includes(event.key)
-        )
-          return;
-      }
-      if (event.type === "wheel" || event.type === "touchmove") {
-        const page = document.scrollingElement;
-        if (!page || page.scrollHeight <= page.clientHeight) return;
-      }
-      last = Date.now();
-      void api("/access/active", {}).catch((error) => {
-        if (!(error instanceof DOMException && error.name === "AbortError"))
-          void check();
-      });
-    }
-    const events = [
-      "click",
-      "keydown",
-      "input",
-      "change",
-      "wheel",
-      "touchmove",
-    ];
-    for (const event of events)
-      document.addEventListener(event, activity, true);
-    return () => {
-      for (const event of events)
-        document.removeEventListener(event, activity, true);
-    };
-  }, []);
-  return (
+function App({ mode, revision }: { mode: Access; revision: number }) {
+  if (mode === "open") return (
     <main className="portal">
       <header>
         <Brand />
         <button onClick={() => void lock()}>Заблокировать</button>
       </header>
-      <nav aria-label="Разделы">
-        {["Обзор", "Диалоги", "Устройства"].map((name) => (
-          <button
-            key={name}
-            aria-current={tab === name ? "page" : undefined}
-            onClick={() => setTab(name)}
-          >
-            {name}
-          </button>
-        ))}
-      </nav>
-      {tab === "Обзор" ? (
-        <Overview revision={revision} />
-      ) : tab === "Диалоги" ? (
-        <Dialogues revision={revision} />
-      ) : (
-        <Devices revision={revision} />
-      )}
+      <Devices revision={revision} />
     </main>
   );
-}
-
-function App({ mode, revision }: { mode: Access; revision: number }) {
-  if (mode === "open") return <Panel revision={revision} />;
   return (
     <main className="login-wrap">
       <section className="login-card">
@@ -537,6 +288,27 @@ function App({ mode, revision }: { mode: Access; revision: number }) {
 }
 
 const root = createRoot(document.getElementById("root")!);
-start((mode, revision) =>
-  flushSync(() => root.render(<App mode={mode} revision={revision} />)),
-);
+let mounted = false;
+trackActivity();
+window.addEventListener("hashchange", () => {
+  if (mounted || location.hash !== "#devices") location.reload();
+});
+start((mode, revision) => {
+  if (mode === "open" && location.hash !== "#devices") {
+    if (!mounted) {
+      mounted = true;
+      root.unmount();
+      mountClient();
+    }
+    return;
+  }
+  if (mounted) {
+    // Keep a draft hidden through disconnection, until the window is revalidated.
+    if (mode === "offline" || mode === "pending") return false;
+    // Discard the original client's in-memory state when access ends.
+    document.getElementById("root")!.replaceChildren();
+    location.reload();
+    return false;
+  }
+  flushSync(() => root.render(<App mode={mode} revision={revision} />));
+});

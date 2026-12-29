@@ -2257,14 +2257,16 @@ class DialogueEngine:
     async def listing(
         self, page: int, scope: str, bot_id: str | None, *,
         query: str = "", errors_only: bool = False, run_id: int | None = None,
-        live_only: bool = False,
+        visible_modes: frozenset[str] | None = None,
     ) -> dict[str, Any]:
         condition = " WHERE r.bot_id=?"
         args: tuple[object, ...] = (bot_id,)
-        if live_only:
+        if visible_modes is not None:
             condition += (
-                " AND r.mode='live' AND NOT COALESCE(json_extract(r.snapshot,'$.invalidated'),0)"
+                " AND r.mode IN (SELECT value FROM json_each(?)) AND r.state!='cancelled' "
+                "AND NOT COALESCE(json_extract(r.snapshot,'$.invalidated'),0)"
             )
+            args += (json.dumps(sorted(visible_modes)),)
         if run_id is not None:
             condition += " AND r.id=?"
             args += (run_id,)

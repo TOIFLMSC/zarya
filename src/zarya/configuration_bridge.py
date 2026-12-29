@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
@@ -514,9 +515,12 @@ class ConfigurationBridge:
             ],
         }
 
-    async def rollback(self, version: int, expected: int) -> str:
+    async def rollback(
+        self, version: int, expected: int, *,
+        authorize: Callable[[Settings, Settings], None] | None = None,
+    ) -> str:
         async with self.store.gate, self.db.transaction() as c:
-            current = await row(c, "SELECT version FROM settings WHERE id=1", ())
+            current = await row(c, "SELECT version,document FROM settings WHERE id=1", ())
             target = await row(
                 c,
                 "SELECT settings_json,prompts_json FROM configuration_releases WHE"
@@ -526,6 +530,8 @@ class ConfigurationBridge:
             if current[0] != expected or not target or version == expected:
                 raise ConflictError
             doc = {"settings": json.loads(target[0]), "prompts": json.loads(target[1])}
+            if authorize:
+                authorize(Settings.model_validate_json(current[1]), validate(canonical(doc))[0])
             id_ = str(uuid4())
             await c.execute(
                 "INSERT INTO configuration_drafts VALUES (?,?,?,?,?,'rollback','pending',?,NULL)",
@@ -533,7 +539,10 @@ class ConfigurationBridge:
             )
             return id_
 
-    async def decide(self, draft_id: str, action: str, expected: int, hash_: str) -> int:
+    async def decide(
+        self, draft_id: str, action: str, expected: int, hash_: str, *,
+        authorize: Callable[[Settings, Settings], None] | None = None,
+    ) -> int:
         async with self.lock, self.store.gate:
             d = await self.db.one(
                 "SELECT base_version,document,hash,files_json,state,applied_versio"
@@ -555,9 +564,11 @@ class ConfigurationBridge:
                     hashes = json.loads(d[3]) | {MARKER: fs.digest(self.marker())}
                     lease = await asyncio.to_thread(FrozenFiles, self.root, hashes)
                 async with self.db.transaction() as c:
-                    active = await row(c, "SELECT version FROM settings WHERE id=1", ())
+                    active = await row(c, "SELECT version,document FROM settings WHERE id=1", ())
                     if expected != active[0] or (action == "apply" and d[0] != expected):
                         raise ConflictError
+                    if authorize:
+                        authorize(Settings.model_validate_json(active[1]), validate(d[1])[0])
                     if action == "apply":
                         settings, prompts = validate(d[1])
                         result = await self.db._update_settings(

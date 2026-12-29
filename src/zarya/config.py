@@ -2,6 +2,21 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+PORTAL_PERMISSIONS = frozenset({
+    "settings", "owner", "behavior", "stop", "memory", "memory_delete", "memory_share",
+    "telegram", "operations", "recorded", "paid", "integration", "notifications",
+    "notifications_paid", "originals", "export", "diagnostics",
+    "configuration", "configuration_apply", "configuration_sync",
+    "obsidian", "obsidian_edit", "obsidian_sync",
+})
+
+
+def parse_permissions(raw: str) -> frozenset[str]:
+    names = raw.split(",") if raw else []
+    if len(names) != len(set(names)):
+        raise ValueError("Повторный допуск внешней панели")
+    return frozenset(names)
+
 
 @dataclass(frozen=True)
 class Config:
@@ -22,6 +37,26 @@ class Config:
     group_history_offset: str = "+03:00"
     portal_host: str = ""
     portal_port: int = 18788
+    portal_permissions: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        if not self.portal_permissions <= PORTAL_PERMISSIONS:
+            raise ValueError("Неизвестный допуск внешней панели")
+        if "owner" in self.portal_permissions and "settings" not in self.portal_permissions:
+            raise ValueError("Для изменения владельца необходим допуск settings")
+
+        required = {
+            "configuration": {"settings"},
+            "configuration_apply": {"configuration"},
+            "configuration_sync": {"configuration"},
+            "obsidian_edit": {"obsidian", "memory"},
+            "obsidian_sync": {"obsidian"},
+        }
+        for permission, dependencies in required.items():
+            if permission in self.portal_permissions and not dependencies.issubset(
+                self.portal_permissions
+            ):
+                raise ValueError("Неполный набор прав внешней панели")
 
     @property
     def origins(self) -> set[str]:
@@ -61,4 +96,5 @@ class Config:
             group_history_offset=os.environ.get("ZARYA_HISTORY_UTC_OFFSET", "+03:00"),
             portal_host=os.environ.get("ZARYA_PORTAL_HOST", ""),
             portal_port=int(os.environ.get("ZARYA_PORTAL_PORT", "18788")),
+            portal_permissions=parse_permissions(os.environ.get("ZARYA_PORTAL_PERMISSIONS", "")),
         )
