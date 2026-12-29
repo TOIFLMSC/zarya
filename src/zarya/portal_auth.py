@@ -9,6 +9,7 @@ import re
 import secrets
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from filelock import FileLock
@@ -22,6 +23,9 @@ from zarya.security import Sessions, bootstrap_token, hash_password, verify_pass
 COOKIE = "__Host-zarya-device-"
 TRUST = 30 * 86400
 KEY_FILE = "portal-token.txt"
+STEP_COOKIE = "__Host-zarya-step"
+STEP_SECONDS = 120
+STEP_LIMIT = 64
 
 
 class Pin(BaseModel):
@@ -29,9 +33,28 @@ class Pin(BaseModel):
     pin: str = Field(pattern=r"^[0-9]{6}$")
 
 
-class Credentials(Pin):
+class Password(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
     login: str = Field(min_length=1, max_length=96, pattern=r"^\S+$")
     password: str = Field(min_length=14, max_length=512)
+
+
+class Credentials(Password, Pin):
+    pass
+
+
+class Confirm(Pin):
+    step: str = Field(pattern=r"^[a-zA-Z0-9_-]{43}$")
+
+
+@dataclass
+class Step:
+    browser: str
+    window: str
+    device: str
+    owner: str
+    expires: float
+    failures: int = 0
 
 
 def keyed_pin(key: str, pin: str) -> str:
@@ -89,6 +112,7 @@ class PortalAuth:
     def __init__(self, db: Database):
         self.db = db
         self.windows: dict[str, str] = {}
+        self.steps: dict[str, Step] = {}
         self.auth_lock = asyncio.Lock()
 
     async def select_cookie(self, cookies: dict[str, str]) -> str:
@@ -144,37 +168,89 @@ class PortalAuth:
         self.windows[Sessions.key(grant)] = device
         return grant
 
+    async def attempt(self) -> tuple[str, str, str]:
+        async with self.db.transaction() as c:
+            now = time.time()
+            await c.execute("DELETE FROM portal_attempts WHERE at<=?", (now - 60,))
+            attempts = await c.execute_fetchall("SELECT count(*) FROM portal_attempts")
+            if next(iter(attempts))[0] >= 10:
+                raise HTTPException(429)
+            await c.execute("INSERT INTO portal_attempts VALUES (?)", (now,))
+        owner = await self.db.one(
+            "SELECT login,password_hash,pin_hash FROM portal_owner WHERE id=1"
+        )
+        if not owner:
+            raise HTTPException(401)
+        return str(owner[0]), str(owner[1]), str(owner[2])
+
+    async def begin(self, token: str, browser: str, window: str, data: Password) -> tuple[str, str]:
+        if self.auth_lock.locked():
+            raise HTTPException(429)
+        async with self.auth_lock:
+            self.steps = {
+                k: v
+                for k, v in self.steps.items()
+                if v.expires > time.monotonic() and v.browser != Sessions.key(browser)
+            }
+            if len(self.steps) >= STEP_LIMIT:
+                raise HTTPException(429)
+            owner = await self.attempt()
+            valid = await asyncio.to_thread(verify_password, data.password, owner[1])
+            if not valid or not hmac.compare_digest(data.login.encode(), owner[0].encode()):
+                raise HTTPException(401)
+            if token and not await self.device(token):
+                raise HTTPException(401)
+            step = secrets.token_urlsafe(32)
+            binding = secrets.token_urlsafe(32)
+            self.steps[Sessions.key(step)] = Step(
+                Sessions.key(binding),
+                Sessions.key(window),
+                Sessions.key(token),
+                Sessions.key(repr(owner)),
+                time.monotonic() + STEP_SECONDS,
+            )
+            return step, binding
+
     async def authenticate(
-        self, token: str, data: Pin, agent: str, cookies: dict[str, str]
+        self, token: str, data: Pin, agent: str, cookies: dict[str, str], browser: str, window: str
     ) -> tuple[str, str, str]:
         if self.auth_lock.locked():
             raise HTTPException(429)
         async with self.auth_lock:
             device = await self.device(token)
-            if not isinstance(data, Credentials) and not device:
+            if type(data) not in (Pin, Confirm):
+                raise HTTPException(400)
+            full = isinstance(data, Confirm)
+            if not full and not device:
                 raise HTTPException(401)
-            async with self.db.transaction() as c:
-                now = time.time()
-                await c.execute("DELETE FROM portal_attempts WHERE at<=?", (now - 60,))
-                attempts = await c.execute_fetchall("SELECT count(*) FROM portal_attempts")
-                if next(iter(attempts))[0] >= 10:
-                    raise HTTPException(429)
-                await c.execute("INSERT INTO portal_attempts VALUES (?)", (now,))
-            owner = await self.db.one(
-                "SELECT login,password_hash,pin_hash FROM portal_owner WHERE id=1"
-            )
-            if not owner:
+            step = None
+            if isinstance(data, Confirm):
+                step_id = Sessions.key(data.step)
+                step = self.steps.get(step_id)
+                if (
+                    not step
+                    or step.expires <= time.monotonic()
+                    or step.browser != Sessions.key(browser)
+                    or step.window != Sessions.key(window)
+                    or step.device != Sessions.key(token)
+                ):
+                    raise HTTPException(401)
+            owner = await self.attempt()
+            if step and step.owner != Sessions.key(repr(owner)):
                 raise HTTPException(401)
             key = await asyncio.to_thread(
                 (self.db.path.parent / KEY_FILE).read_text, encoding="utf-8"
             )
             key = key.strip()
             valid = await asyncio.to_thread(verify_password, keyed_pin(key, data.pin), owner[2])
-            if isinstance(data, Credentials):
-                password_ok = await asyncio.to_thread(verify_password, data.password, owner[1])
-                valid &= password_ok and hmac.compare_digest(data.login.encode(), owner[0].encode())
             if not valid:
-                if device and not isinstance(data, Credentials):
+                if step:
+                    step.failures += 1
+                    if step.failures >= 5:
+                        self.steps.pop(step_id, None)
+                        raise HTTPException(401)
+                    raise HTTPException(403)
+                if device and not full:
                     async with self.db.transaction() as c:
                         await c.execute(
                             "UPDATE portal_devices SET failures=failures+1 WHERE id=?", (device,)
@@ -186,11 +262,24 @@ class PortalAuth:
             async with self.db.transaction() as c:
                 now = time.time()
                 await c.execute("DELETE FROM portal_devices WHERE last_active<=?", (now - TRUST,))
-                if isinstance(data, Credentials):
+                if step:
+                    if (
+                        self.steps.pop(step_id, None) is not step
+                        or step.expires <= time.monotonic()
+                    ):
+                        raise HTTPException(401)
+                    if device:
+                        current = await c.execute_fetchall(
+                            "SELECT 1 FROM portal_devices WHERE id=? AND token_hash=?",
+                            (device, Sessions.key(token)),
+                        )
+                        if not current:
+                            raise HTTPException(401)
+                if full:
                     await c.executemany(
                         "DELETE FROM portal_devices WHERE id=? AND token_hash=?",
                         [
-                            (name[len(COOKIE):], Sessions.key(value))
+                            (name[len(COOKIE) :], Sessions.key(value))
                             for name, value in cookies.items()
                         ],
                     )
@@ -210,8 +299,9 @@ class PortalAuth:
                     )
                 else:
                     result = await c.execute(
-                        "UPDATE portal_devices SET last_active=?,failures=0 WHERE id=?",
-                        (now, device),
+                        "UPDATE portal_devices SET last_active=?,failures=0 "
+                        "WHERE id=? AND last_active>?",
+                        (now, device, now - TRUST),
                     )
                     if not result.rowcount:
                         raise HTTPException(401)

@@ -21,7 +21,16 @@ from zarya.activity import ACTIVITY_BUCKET_MINUTES, overview_activity
 from zarya.config import Config
 from zarya.dialogue import DialogueEngine
 from zarya.models import DialogueSearch
-from zarya.portal_auth import COOKIE, TRUST, Credentials, Pin, PortalAuth
+from zarya.portal_auth import (
+    COOKIE,
+    STEP_COOKIE,
+    STEP_SECONDS,
+    TRUST,
+    Confirm,
+    Password,
+    Pin,
+    PortalAuth,
+)
 from zarya.security import Sessions
 from zarya.telegram_runtime import TelegramRuntime
 
@@ -38,6 +47,7 @@ HEADERS = {
 }
 POST = {
     "/access/login",
+    "/access/confirm",
     "/access/unlock",
     "/access/resume",
     "/access/active",
@@ -164,12 +174,33 @@ class Portal:
                 await self.auth.require(token, grant)
                 mode = "open"
             return JSONResponse({"mode": mode})
-        if path in ("/access/login", "/access/unlock"):
-            data = (Credentials if path == "/access/login" else Pin).model_validate_json(body)
+        browser = request.cookies.get(STEP_COOKIE, "")
+        if path in ("/access/login", "/access/confirm") and not re.fullmatch(
+            r"[a-zA-Z0-9_-]{43}", grant
+        ):
+            raise HTTPException(401)
+        if path == "/access/login":
+            data = Password.model_validate_json(body)
+            step, binding = await self.auth.begin(token, browser, grant, data)
+            response = JSONResponse({"step": step})
+            response.set_cookie(
+                STEP_COOKIE,
+                binding,
+                max_age=STEP_SECONDS,
+                secure=True,
+                httponly=True,
+                samesite="strict",
+            )
+            return response
+        if path in ("/access/confirm", "/access/unlock"):
+            pin = (Confirm if path == "/access/confirm" else Pin).model_validate_json(body)
             agent = h.get("user-agent", "")
-            token, grant, device = await self.auth.authenticate(token, data, agent, cookies)
+            token, grant, device = await self.auth.authenticate(
+                token, pin, agent, cookies, browser, grant
+            )
             response = JSONResponse({"window": grant, "device": device})
-            if isinstance(data, Credentials):
+            if isinstance(pin, Confirm):
+                response.delete_cookie(STEP_COOKIE, secure=True, httponly=True, samesite="strict")
                 for stale in cookies:
                     response.delete_cookie(stale, secure=True, httponly=True, samesite="strict")
             return trust(response, device, token)

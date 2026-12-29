@@ -290,6 +290,7 @@ def create_app(
             finally:
                 ready = False
                 portal.auth.windows.clear()
+                portal.auth.steps.clear()
                 sessions.values.clear()
                 await configuration_bridge.stop()
                 await obsidian.stop()

@@ -1,8 +1,11 @@
 type Mode = "login" | "pin" | "open";
-export type Access = Mode | "loading" | "offline" | "pending";
+export type Access =
+  Mode | "confirm" | "expired" | "loading" | "offline" | "pending";
 
 let grant = "";
 let device = "";
+let step: { id: string; window: string } | undefined;
+let expired = false;
 type Session = { window: string; device: string };
 let requests = new AbortController();
 let show: (mode: Access, revision: number) => void;
@@ -16,9 +19,11 @@ export class AccessError extends Error {
     super(
       status === 429
         ? "Слишком много попыток. Подождите минуту."
-        : status === 401
-          ? "Проверьте данные для входа."
-          : "Сервис недоступен. Повторите попытку.",
+        : status === 403
+          ? "Проверьте PIN и повторите попытку."
+          : status === 401
+            ? "Проверьте данные для входа."
+            : "Сервис недоступен. Повторите попытку.",
     );
   }
 }
@@ -56,6 +61,7 @@ function hide() {
 }
 
 function reveal(mode: Access) {
+  if (document.hidden) return;
   show(mode, revision);
   delete document.documentElement.dataset.closed;
 }
@@ -64,7 +70,8 @@ async function flushLock() {
   const id = sessionStorage.getItem(logoutKey);
   if (id) {
     await send("/access/logout", { id }, "", true);
-    if (sessionStorage.getItem(logoutKey) === id) sessionStorage.removeItem(logoutKey);
+    if (sessionStorage.getItem(logoutKey) === id)
+      sessionStorage.removeItem(logoutKey);
     sessionStorage.removeItem(lockKey);
     return;
   }
@@ -75,20 +82,29 @@ async function flushLock() {
   } catch (error) {
     if (!(error instanceof AccessError && error.status === 401)) throw error;
   }
-  if (sessionStorage.getItem(lockKey) === pending) sessionStorage.removeItem(lockKey);
+  if (sessionStorage.getItem(lockKey) === pending)
+    sessionStorage.removeItem(lockKey);
 }
 
 export async function check() {
   hide();
+  if (document.hidden) return;
   const version = revision;
   try {
     await flushLock();
     const state = await send<{ mode: Mode }>("/access/state");
     if (version !== revision) return;
+    if (state.mode !== "login") step = undefined;
     if (grant && state.mode === "open") reveal("open");
     else {
       grant = "";
-      reveal(state.mode);
+      reveal(
+        step
+          ? "confirm"
+          : expired && state.mode === "login"
+            ? "expired"
+            : state.mode,
+      );
     }
   } catch (error) {
     if (version !== revision) return;
@@ -114,15 +130,78 @@ export async function lock() {
   await check();
 }
 
-export async function login(mode: "login" | "pin", body: object) {
+export async function login(mode: "login" | "pin" | "confirm", body: object) {
   const version = revision;
-  const result = await send<Session>(
-    mode === "login" ? "/access/login" : "/access/unlock",
-    body,
-  );
-  if (version !== revision) {
-    await send("/access/lock", {}, result.window, true);
+  expired = false;
+  if (mode === "pin") {
+    await accept(await send<Session>("/access/unlock", body), version);
     return;
+  }
+  if (!navigator.locks) {
+    throw new Error("Для входа нужен браузер с поддержкой Web Locks и HTTPS.");
+  }
+  await navigator.locks.request(
+    "zarya.full-login",
+    { mode: "exclusive", ifAvailable: true },
+    async (lock) => {
+      if (!lock) {
+        throw new Error(
+          "В другой вкладке уже идёт вход. Дождитесь его завершения.",
+        );
+      }
+      const state = await send<{ mode: Mode }>("/access/state", undefined, "");
+      if (version !== revision)
+        throw new Error("Проверьте состояние входа и повторите попытку.");
+      if (state.mode !== "login") {
+        step = undefined;
+        reveal("pin");
+        return;
+      }
+      // Keep the lock until the response and its cookie have been processed,
+      // even if a visibility change cancels ordinary reads during login.
+      if (mode === "login") {
+        const nonce = crypto.getRandomValues(new Uint8Array(32));
+        const window = btoa(String.fromCharCode(...nonce))
+          .replaceAll("+", "-")
+          .replaceAll("/", "_")
+          .replaceAll("=", "");
+        const result = await send<{ step: string }>(
+          "/access/login",
+          body,
+          window,
+          true,
+        );
+        if (version !== revision) throw new Error("Повторите вход.");
+        step = { id: result.step, window };
+        reveal("confirm");
+        return;
+      }
+      if (!step) throw new Error("Повторите вход.");
+      try {
+        const result = await send<Session>(
+          "/access/confirm",
+          { ...body, step: step.id },
+          step.window,
+          true,
+        );
+        step = undefined;
+        await accept(result, version);
+      } catch (error) {
+        if (error instanceof AccessError && error.status === 401) {
+          step = undefined;
+          expired = true;
+        }
+        throw error;
+      }
+    },
+  );
+}
+
+async function accept(result: Session, version: number) {
+  if (version !== revision) {
+    // The form's error handler clears the credentials and refreshes visible access.
+    sessionStorage.setItem(lockKey, result.window);
+    throw new Error("Проверьте состояние входа и повторите попытку.");
   }
   grant = result.window;
   device = result.device;
@@ -189,6 +268,7 @@ export function start(set: (mode: Access, revision: number) => void) {
 
   window.addEventListener("pagehide", () => {
     hide();
+    step = undefined;
     // A live tab never stores its grant, so duplicating it cannot copy access.
     if (grant) sessionStorage.setItem(resumeKey, grant);
     grant = "";

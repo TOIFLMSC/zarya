@@ -32,12 +32,12 @@ function Brand() {
   );
 }
 
-function Login({ mode }: { mode: "login" | "pin" }) {
+function Login({ mode }: { mode: "login" | "pin" | "confirm" | "expired" }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const first = useRef<HTMLInputElement>(null);
   useEffect(() => first.current?.focus(), []);
-  const full = mode === "login";
+  const full = mode === "login" || mode === "expired";
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
@@ -45,7 +45,7 @@ function Login({ mode }: { mode: "login" | "pin" }) {
     setBusy(true);
     setError("");
     try {
-      await login(mode, values);
+      await login(full ? "login" : mode, values);
     } catch (error) {
       form.reset();
       setError(errorText(error));
@@ -56,7 +56,19 @@ function Login({ mode }: { mode: "login" | "pin" }) {
   }
   return (
     <>
-      <h1>{full ? "Вход в панель" : "Разблокировка"}</h1>
+      <h1>
+        {full
+          ? "Вход в панель"
+          : mode === "confirm"
+            ? "Подтверждение входа"
+            : "Разблокировка"}
+      </h1>
+      {mode === "expired" && !error && (
+        <p role="alert">
+          Срок подтверждения истёк или вход отменён. Введите логин и пароль
+          заново.
+        </p>
+      )}
       <form onSubmit={submit}>
         {full && (
           <>
@@ -83,19 +95,21 @@ function Login({ mode }: { mode: "login" | "pin" }) {
             </label>
           </>
         )}
-        <label>
-          PIN из шести цифр
-          <input
-            name="pin"
-            ref={full ? undefined : first}
-            type="password"
-            inputMode="numeric"
-            autoComplete="off"
-            required
-            maxLength={6}
-            pattern="[0-9]{6}"
-          />
-        </label>
+        {!full && (
+          <label>
+            PIN из шести цифр
+            <input
+              name="pin"
+              ref={first}
+              type="password"
+              inputMode="numeric"
+              autoComplete="off"
+              required
+              maxLength={6}
+              pattern="[0-9]{6}"
+            />
+          </label>
+        )}
         {error && <p role="alert">{error}</p>}
         <button className="primary full" disabled={busy}>
           {full ? "Войти" : "Разблокировать"}
@@ -422,12 +436,22 @@ function Panel({ revision }: ReadProps) {
         return;
       const target = event.target;
       if (!(target instanceof Element) || !target.closest(".portal")) return;
-      if (event.type === "click" && !target.closest("button, input, select")) return;
+      if (event.type === "click" && !target.closest("button, input, select"))
+        return;
       if (event instanceof KeyboardEvent) {
-        if (event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
+        if (
+          event.repeat ||
+          event.altKey ||
+          event.ctrlKey ||
+          event.metaKey ||
+          event.shiftKey
+        )
           return;
-        if (!target.closest("input, select, button") ||
-            !["Enter", " ", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+        if (
+          !target.closest("input, select, button") ||
+          !["Enter", " ", "ArrowUp", "ArrowDown"].includes(event.key)
+        )
+          return;
       }
       if (event.type === "wheel" || event.type === "touchmove") {
         const page = document.scrollingElement;
@@ -435,13 +459,23 @@ function Panel({ revision }: ReadProps) {
       }
       last = Date.now();
       void api("/access/active", {}).catch((error) => {
-        if (!(error instanceof DOMException && error.name === "AbortError")) void check();
+        if (!(error instanceof DOMException && error.name === "AbortError"))
+          void check();
       });
     }
-    const events = ["click", "keydown", "input", "change", "wheel", "touchmove"];
-    for (const event of events) document.addEventListener(event, activity, true);
+    const events = [
+      "click",
+      "keydown",
+      "input",
+      "change",
+      "wheel",
+      "touchmove",
+    ];
+    for (const event of events)
+      document.addEventListener(event, activity, true);
     return () => {
-      for (const event of events) document.removeEventListener(event, activity, true);
+      for (const event of events)
+        document.removeEventListener(event, activity, true);
     };
   }, []);
   return (
@@ -478,7 +512,10 @@ function App({ mode, revision }: { mode: Access; revision: number }) {
     <main className="login-wrap">
       <section className="login-card">
         <Brand />
-        {mode === "login" || mode === "pin" ? (
+        {mode === "login" ||
+        mode === "pin" ||
+        mode === "confirm" ||
+        mode === "expired" ? (
           <Login mode={mode} key={mode} />
         ) : mode === "loading" ? (
           <p role="status">Проверяем доступ…</p>
@@ -500,4 +537,6 @@ function App({ mode, revision }: { mode: Access; revision: number }) {
 }
 
 const root = createRoot(document.getElementById("root")!);
-start((mode, revision) => flushSync(() => root.render(<App mode={mode} revision={revision} />)));
+start((mode, revision) =>
+  flushSync(() => root.render(<App mode={mode} revision={revision} />)),
+);

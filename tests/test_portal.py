@@ -1,5 +1,6 @@
 import asyncio
 import json
+import secrets
 import socket
 import sqlite3
 from contextlib import asynccontextmanager
@@ -13,12 +14,13 @@ from zarya.app import COOKIE as LOCAL_COOKIE
 from zarya.app import create_app
 from zarya.backup import backup, restore, verify
 from zarya.config import Config
-from zarya.portal_auth import COOKIE, KEY_FILE, TRUST, Credentials, configure
+from zarya.portal_auth import COOKIE, KEY_FILE, STEP_COOKIE, TRUST, Credentials, configure
 
 HOST = "panel.example.org"
 ORIGIN = "https://" + HOST
 LOGIN = {"login": "owner", "password": "synthetic-test-password", "pin": "001234"}
 PIN = {"pin": LOGIN["pin"]}
+PASSWORD = {k: LOGIN[k] for k in ("login", "password")}
 WINDOW = "X-Zarya-Window"
 
 
@@ -26,7 +28,7 @@ def client(app):
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app.state.portal),
         base_url=ORIGIN,
-        headers={"Origin": ORIGIN, "X-Zarya": "1"},
+        headers={"Origin": ORIGIN, "X-Zarya": "1", WINDOW: secrets.token_urlsafe(32)},
     )
 
 
@@ -40,11 +42,79 @@ async def running(path, *, setup=True):
         yield app, browser
 
 
+async def begin(browser):
+    browser.headers[WINDOW] = secrets.token_urlsafe(32)
+    response = await browser.post("/access/login", json=PASSWORD)
+    assert response.status_code == 200
+    assert set(response.json()) == {"step"}
+    return response.json()
+
+
 async def login(browser):
-    response = await browser.post("/access/login", json=LOGIN)
+    step = await begin(browser)
+    response = await browser.post("/access/confirm", json={**step, **PIN})
     assert response.status_code == 200
     browser.headers[WINDOW] = response.json()["window"]
     return response
+
+
+async def test_password_step_is_bound_to_browser_and_consumed_once(tmp_path):
+    async with running(tmp_path) as (app, first), client(app) as second:
+        assert (await first.post("/access/login", json=LOGIN)).status_code == 400
+        assert (
+            await first.post("/access/login", json={**PASSWORD, "login": "bad"})
+        ).status_code == 401
+        assert (await first.post("/access/unlock", json=PIN)).status_code == 401
+        step = await begin(first)
+        assert set(first.cookies.keys()) == {STEP_COOKIE}
+        assert (await first.get("/access/state")).json() == {"mode": "login"}
+        assert (await first.get("/api/dialogues")).status_code == 401
+        assert not app.state.portal.auth.windows
+        assert await app.state.db.one("SELECT count(*) FROM portal_devices") == (0,)
+        body = {**step, **PIN}
+        assert (await second.post("/access/confirm", json=body)).status_code == 401
+        second.cookies.set(STEP_COOKIE, first.cookies[STEP_COOKIE], domain=HOST)
+        assert (await second.post("/access/confirm", json=body)).status_code == 401
+        assert (await first.post("/access/confirm", json=PIN)).status_code == 400
+        assert (
+            await first.post("/access/confirm", json={**step, "pin": "999999"})
+        ).status_code == 403
+        binding = first.cookies[STEP_COOKIE]
+        assert (await first.post("/access/confirm", json=body)).status_code == 200
+        assert STEP_COOKIE not in first.cookies
+        first.cookies.clear()
+        first.cookies.set(STEP_COOKIE, binding, domain=HOST)
+        assert (await first.post("/access/confirm", json=body)).status_code == 401
+
+
+async def test_step_expiry_attempts_and_replacement(tmp_path):
+    async with running(tmp_path) as (app, first):
+        step = await begin(first)
+        new = await begin(first)
+        assert (await first.post("/access/confirm", json={**step, **PIN})).status_code == 401
+        for status in (403, 403, 403, 403, 401):
+            response = await first.post("/access/confirm", json={**new, "pin": "999999"})
+            assert response.status_code == status
+        assert (await first.post("/access/confirm", json={**new, **PIN})).status_code == 401
+        step = await begin(first)
+        auth = app.state.portal.auth
+        auth.steps[portal_auth.Sessions.key(step["step"])].expires = 0
+        assert (await first.post("/access/confirm", json={**step, **PIN})).status_code == 401
+        assert not auth.windows
+
+
+async def test_step_after_device_revocation_and_concurrent_confirmation(tmp_path):
+    async with running(tmp_path) as (app, first):
+        device = (await login(first)).json()["device"]
+        step = await begin(first)
+        await first.post("/access/logout", json={"id": device})
+        assert (await first.post("/access/confirm", json={**step, **PIN})).status_code == 401
+        body = {**(await begin(first)), **PIN}
+        replies = await asyncio.gather(
+            *(first.post("/access/confirm", json=body) for _ in range(2))
+        )
+        assert [r.status_code for r in replies].count(200) == 1
+        assert await app.state.db.one("SELECT count(*) FROM portal_devices") == (1,)
 
 
 async def test_boundary_and_isolation(tmp_path):
@@ -78,7 +148,7 @@ async def test_boundary_and_isolation(tmp_path):
             await browser.post("/access/login", json={**LOGIN, "pin": "１２３４５６"})
         ).status_code == 400
         assert (
-            await browser.post("/access/login", json={**LOGIN, "password": "short"})
+            await browser.post("/access/login", json={**PASSWORD, "password": "short"})
         ).status_code == 400
         assert (await browser.get("/access/state")).json() == {"mode": "login"}
         browser.cookies.set(LOCAL_COOKIE, "test")
@@ -182,9 +252,7 @@ async def test_logout_after_restart_is_idempotent_and_uses_only_own_cookie(tmp_p
         logout = {"id": (await login(first)).json()["device"]}
         await login(second)
         token = first.cookies[COOKIE + logout["id"]]
-        device = next(
-            d for d in (await first.get("/access/devices")).json() if not d["current"]
-        )
+        device = next(d for d in (await first.get("/access/devices")).json() if not d["current"])
         # The server has restarted while the browser is retrying a pending logout.
         app.state.portal.auth.windows.clear()
         assert (await first.post("/access/revoke", json={"id": device["id"]})).status_code == 401
@@ -289,11 +357,11 @@ async def test_auth_limits_and_rotation(tmp_path):
         for _ in range(5):
             assert (await browser.post("/access/unlock", json={"pin": "999999"})).status_code == 401
         assert (await browser.get("/access/state")).json()["mode"] == "login"
-        for _ in range(4):
+        for _ in range(3):
             assert (
-                await browser.post("/access/login", json={**LOGIN, "login": "bad"})
+                await browser.post("/access/login", json={**PASSWORD, "login": "bad"})
             ).status_code == 401
-        assert (await browser.post("/access/login", json=LOGIN)).status_code == 429
+        assert (await browser.post("/access/login", json=PASSWORD)).status_code == 429
         with pytest.raises(Timeout):
             await configure(tmp_path, Credentials(**LOGIN))
         assert await app.state.db.one("SELECT count(*) FROM portal_attempts") == (10,)
@@ -302,7 +370,8 @@ async def test_auth_limits_and_rotation(tmp_path):
         browser.cookies.set(name, old)
         assert (await browser.get("/access/state")).json()["mode"] == "login"
         (tmp_path / KEY_FILE).unlink()
-        assert (await browser.post("/access/login", json=LOGIN)).status_code == 503
+        step = await begin(browser)
+        assert (await browser.post("/access/confirm", json={**step, **PIN})).status_code == 503
         assert COOKIE not in (await browser.get("/access/state")).text
 
 
