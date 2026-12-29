@@ -185,7 +185,14 @@ async def test_obsidian_edit_uses_registered_changes_without_paths(tmp_path):
         assert result.json()["changes"][0]["reason"] == "Запись изменилась после выгрузки"
         async with app.state.db.transaction() as conn:
             await conn.execute(
-                "UPDATE obsidian_changes SET reason=? WHERE id=?",
+                "UPDATE obsidian_changes SET state='conflict', reason=? WHERE id=?",
+                ("Запись изменилась", change["id"]),
+            )
+        result = await browser.get("/panel/obsidian")
+        assert result.json()["changes"][0]["reason"] == "Запись изменилась"
+        async with app.state.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE obsidian_changes SET state='pending', reason=? WHERE id=?",
                 ("PRIVATE_CANARY", change["id"]),
             )
         assert "PRIVATE_CANARY" not in (await browser.get("/panel/obsidian")).text
