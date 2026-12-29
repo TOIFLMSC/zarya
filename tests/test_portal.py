@@ -103,6 +103,44 @@ async def test_step_expiry_attempts_and_replacement(tmp_path):
         assert not auth.windows
 
 
+async def test_revoke_after_cookie_selection_cannot_create_new_device(tmp_path, monkeypatch):
+    async with running(tmp_path) as (app, first):
+        device = (await login(first)).json()["device"]
+        step = await begin(first)
+        auth = app.state.portal.auth
+        select = auth.select_cookie
+
+        async def revoke_after_selection(cookies):
+            token = await select(cookies)
+            assert token
+            await auth.logout(token, device)
+            return token
+
+        monkeypatch.setattr(auth, "select_cookie", revoke_after_selection)
+        result = await first.post("/access/confirm", json={**step, **PIN})
+        assert result.status_code == 401
+        assert "set-cookie" not in result.headers
+        assert await app.state.db.one("SELECT count(*) FROM portal_devices") == (0,)
+
+
+async def test_failed_login_in_another_tab_preserves_password_step(tmp_path, monkeypatch):
+    now = 2000000000
+    monkeypatch.setattr(portal_auth.time, "time", lambda: now)
+    async with running(tmp_path) as (app, first), client(app) as second:
+        step = await begin(first)
+        second.cookies.set(STEP_COOKIE, first.cookies[STEP_COOKIE], domain=HOST)
+        response = await second.post("/access/login", json={**PASSWORD, "login": "bad"})
+        assert response.status_code == 401
+        assert "set-cookie" not in response.headers
+        async with app.state.db.transaction() as db:
+            await db.executemany("INSERT INTO portal_attempts VALUES (?)", [(now,)] * 8)
+        response = await second.post("/access/login", json=PASSWORD)
+        assert response.status_code == 429
+        assert "set-cookie" not in response.headers
+        now += 61
+        assert (await first.post("/access/confirm", json={**step, **PIN})).status_code == 200
+
+
 async def test_step_after_device_revocation_and_concurrent_confirmation(tmp_path):
     async with running(tmp_path) as (app, first):
         device = (await login(first)).json()["device"]

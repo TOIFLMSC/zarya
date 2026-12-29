@@ -187,19 +187,21 @@ class PortalAuth:
         if self.auth_lock.locked():
             raise HTTPException(429)
         async with self.auth_lock:
-            self.steps = {
-                k: v
-                for k, v in self.steps.items()
-                if v.expires > time.monotonic() and v.browser != Sessions.key(browser)
-            }
-            if len(self.steps) >= STEP_LIMIT:
-                raise HTTPException(429)
             owner = await self.attempt()
             valid = await asyncio.to_thread(verify_password, data.password, owner[1])
             if not valid or not hmac.compare_digest(data.login.encode(), owner[0].encode()):
                 raise HTTPException(401)
             if token and not await self.device(token):
                 raise HTTPException(401)
+            # Failed attempts in another tab must leave the current step usable.
+            remaining = {
+                k: v
+                for k, v in self.steps.items()
+                if v.expires > time.monotonic() and v.browser != Sessions.key(browser)
+            }
+            if len(remaining) >= STEP_LIMIT:
+                raise HTTPException(429)
+            self.steps = remaining
             step = secrets.token_urlsafe(32)
             binding = secrets.token_urlsafe(32)
             self.steps[Sessions.key(step)] = Step(
@@ -221,7 +223,7 @@ class PortalAuth:
             if type(data) not in (Pin, Confirm):
                 raise HTTPException(400)
             full = isinstance(data, Confirm)
-            if not full and not device:
+            if not device and (token or not full):
                 raise HTTPException(401)
             step = None
             if isinstance(data, Confirm):
@@ -268,10 +270,11 @@ class PortalAuth:
                         or step.expires <= time.monotonic()
                     ):
                         raise HTTPException(401)
-                    if device:
+                    if token:
                         current = await c.execute_fetchall(
-                            "SELECT 1 FROM portal_devices WHERE id=? AND token_hash=?",
-                            (device, Sessions.key(token)),
+                            "SELECT 1 FROM portal_devices WHERE id=? AND token_hash=? "
+                            "AND last_active>?",
+                            (device, Sessions.key(token), now - TRUST),
                         )
                         if not current:
                             raise HTTPException(401)
