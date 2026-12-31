@@ -639,6 +639,16 @@ class VpnBridge:
             )
         try:
             await transport.send(owner, rendered.text, None)
+        except (TelegramForbiddenError, TelegramBadRequest):
+            if diagnostic:
+                # Telegram definitively rejected the warning. Keep the event, but
+                # remove the claim so its closure cannot imply a delivered warning.
+                async with self.db.transaction() as conn:
+                    await conn.execute(
+                        "DELETE FROM vpn_notices WHERE source=? AND key=? AND owner=?",
+                        (self.source, key, owner),
+                    )
+            raise
         except TelegramRetryAfter:
             async with self.db.transaction() as conn:
                 current = await preferences(conn)

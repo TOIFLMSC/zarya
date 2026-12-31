@@ -3,6 +3,7 @@ import time
 from unittest.mock import AsyncMock
 
 import pytest
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 
 from zarya.vpn_bridge import Event, Exchange, SwitchResult, VpnBridge, event_text, private_owner
 
@@ -460,6 +461,56 @@ async def test_confirmed_failure_survives_recovery_and_replay(incident_bridge, w
     assert not await bridge.deliver("42", tg)
     assert "не прошёл проверку" in tg.sends[0][1]
     assert "снова работает" in tg.sends[1][1]
+
+
+@pytest.mark.parametrize("error", [TelegramForbiddenError, TelegramBadRequest])
+async def test_rejected_diagnostic_cannot_trigger_recovery(incident_bridge, error):
+    from aiogram.methods import SendMessage
+
+    bridge = incident_bridge
+    tg = Telegram()
+    opening = (1, "incident.opened", "route_unknown", 1)
+    await bridge.exchange(incident_packet([opening], "unknown"))
+    rejected = AsyncMock()
+    rejected.send.side_effect = error(SendMessage(chat_id=1234, text="diagnostic"), "rejected")
+    with pytest.raises(error):
+        await bridge.deliver("42", rejected)
+    assert not await bridge.deliver("42", tg)
+    await bridge.exchange(incident_packet([(2, "incident.closed", "main_healthy", 1)], "up"))
+    assert not await bridge.deliver("42", tg)
+    assert not tg.sends
+    assert (await bridge.db.one("SELECT COUNT(*) FROM vpn_events"))[0] == 2
+
+
+async def test_ambiguous_diagnostic_keeps_claim_without_retry(incident_bridge):
+    bridge = incident_bridge
+    tg = Telegram()
+    tg.unknown_send = True
+    await bridge.exchange(incident_packet([(1, "incident.opened", "route_unknown", 1)], "unknown"))
+    with pytest.raises(TimeoutError):
+        await bridge.deliver("42", tg)
+    tg.unknown_send = False
+    assert not await bridge.deliver("42", tg)
+    assert len(tg.sends) == 1
+    assert (await bridge.db.one("SELECT attempted FROM vpn_notices"))[0] == 1
+
+
+async def test_rate_limited_diagnostic_retries_if_still_active(incident_bridge):
+    from aiogram.exceptions import TelegramRetryAfter
+    from aiogram.methods import SendMessage
+
+    bridge = incident_bridge
+    tg = Telegram()
+    await bridge.exchange(incident_packet([(1, "incident.opened", "route_unknown", 1)], "unknown"))
+    rejected = AsyncMock()
+    rejected.send.side_effect = TelegramRetryAfter(
+        SendMessage(chat_id=1234, text="diagnostic"), "retry", 1
+    )
+    with pytest.raises(TelegramRetryAfter):
+        await bridge.deliver("42", rejected)
+    assert await bridge.deliver("42", tg)
+    assert not await bridge.deliver("42", tg)
+    assert len(tg.sends) == 1
 
 
 async def test_diagnostic_rate_limit_during_recovery_cancels_both(incident_bridge):
