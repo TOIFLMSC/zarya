@@ -3,6 +3,7 @@ import time
 from unittest.mock import AsyncMock
 
 import pytest
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 
 from zarya.vpn_bridge import Event, Exchange, SwitchResult, VpnBridge, event_text, private_owner
 
@@ -348,6 +349,250 @@ class Telegram:
 
     async def vpn_answer(self, callback, text):
         pass
+
+
+@pytest.fixture
+async def incident_bridge(tmp_path):
+    from zarya.database import Database
+    from zarya.models import Settings
+
+    db = Database(tmp_path / "vpn.sqlite")
+    await db.open()
+    try:
+        async with db.transaction() as conn:
+            await conn.execute(
+                "UPDATE settings SET document=?",
+                (Settings(owner_telegram_id="1234").model_dump_json(),),
+            )
+        yield VpnBridge(db, "stand", "x" * 32, lambda: 1_800_000_000)
+    finally:
+        await db.close()
+
+
+def incident_packet(events, health, head=None):
+    packet = json.loads(offer_packet(1_800_000_000, "1234"))
+    head = head or events[-1][0]
+    packet["snapshot"].update(sequence=head, health=health, event_head=head, offer=None)
+    packet["events"] = [
+        {
+            "id": eid, "sequence": eid, "at": 1_800_000_000,
+            "kind": kind, "reason": reason, "main": "Frankfurt", "target": "Не определён",
+            "offer_id": incident,
+        }
+        for eid, kind, reason, incident in events
+    ]
+    return json.dumps(packet).encode()
+
+
+@pytest.mark.parametrize("reason", ["route_unknown", "router_unavailable"])
+@pytest.mark.parametrize("split", [False, True])
+async def test_resolved_diagnostic_keeps_history_without_notices(incident_bridge, reason, split):
+    bridge = incident_bridge
+    tg = Telegram()
+    opening = (1, "incident.opened", reason, 1)
+    closing = (2, "incident.closed", "main_healthy", 1)
+    if split:
+        assert (await bridge.exchange(incident_packet([opening], "unknown")))["ack"] == 1
+        packet = incident_packet([closing], "up")
+    else:
+        packet = incident_packet([opening, closing], "up")
+    assert (await bridge.exchange(packet))["ack"] == 2
+    assert (await bridge.exchange(packet))["ack"] == 2
+    assert not await bridge.deliver("42", tg)
+    assert not tg.sends
+    assert (await bridge.db.one("SELECT COUNT(*) FROM vpn_events"))[0] == 2
+    assert (await bridge.db.one("SELECT COUNT(*) FROM vpn_notices"))[0] == 0
+
+
+@pytest.mark.parametrize("health", ["up", "unknown"])
+async def test_diagnostic_awaits_batched_history_but_real_failure_does_not(incident_bridge, health):
+    bridge = incident_bridge
+    tg = Telegram()
+    events = [(1, "incident.opened", "main_failed", 1), (2, "incident.closed", "main_healthy", 1)]
+    events.extend((i, "offer.revoked", "main_changed", i) for i in range(3, 20))
+    events.append((20, "incident.opened", "route_unknown", 20))
+    assert (await bridge.exchange(incident_packet(events, health, head=21)))["ack"] == 20
+    assert await bridge.deliver("42", tg)
+    assert await bridge.deliver("42", tg)
+    assert not await bridge.deliver("42", tg)
+    assert "не прошёл проверку" in tg.sends[0][1]
+    assert "снова работает" in tg.sends[1][1]
+    closing = (21, "incident.closed", "main_healthy", 20)
+    assert (await bridge.exchange(incident_packet([closing], health)))["ack"] == 21
+    assert not await bridge.deliver("42", tg)
+    assert (await bridge.db.one("SELECT COUNT(*) FROM vpn_notices WHERE attempted=0"))[0] == 0
+
+
+@pytest.mark.parametrize("reason, detail", [
+    ("route_unknown", "маршрут"),
+    ("router_unavailable", "роутер"),
+])
+async def test_sent_diagnostic_gets_verification_recovery(incident_bridge, reason, detail):
+    bridge = incident_bridge
+    tg = Telegram()
+    await bridge.exchange(incident_packet([(1, "incident.opened", reason, 1)], "unknown"))
+    assert await bridge.deliver("42", tg)
+    assert detail in tg.sends[0][1].lower()
+    assert "не прошёл проверку" not in tg.sends[0][1]
+    await bridge.exchange(incident_packet([(2, "incident.closed", "main_healthy", 1)], "up"))
+    assert await bridge.deliver("42", tg)
+    assert "подтверждена" in tg.sends[1][1]
+    assert "снова работает" not in tg.sends[1][1]
+    assert not await bridge.deliver("42", tg)
+
+
+@pytest.mark.parametrize("warned", [True, False])
+async def test_confirmed_failure_survives_recovery_and_replay(incident_bridge, warned):
+    bridge = incident_bridge
+    tg = Telegram()
+    await bridge.exchange(incident_packet([(1, "incident.opened", "route_unknown", 1)], "unknown"))
+    if warned:
+        assert await bridge.deliver("42", tg)
+        tg.sends.clear()
+    packet = incident_packet([
+        (2, "incident.confirmed", "main_failed", 1),
+        (3, "incident.confirmed", "main_failed", 1),
+        (4, "incident.closed", "main_healthy", 1),
+    ], "up")
+    assert (await bridge.exchange(packet))["ack"] == 4
+    assert (await bridge.exchange(packet))["ack"] == 4
+    assert await bridge.deliver("42", tg)
+    assert await bridge.deliver("42", tg)
+    assert not await bridge.deliver("42", tg)
+    assert "не прошёл проверку" in tg.sends[0][1]
+    assert "снова работает" in tg.sends[1][1]
+
+
+@pytest.mark.parametrize("error", [TelegramForbiddenError, TelegramBadRequest])
+async def test_rejected_diagnostic_cannot_trigger_recovery(incident_bridge, error):
+    from aiogram.methods import SendMessage
+
+    bridge = incident_bridge
+    tg = Telegram()
+    opening = (1, "incident.opened", "route_unknown", 1)
+    await bridge.exchange(incident_packet([opening], "unknown"))
+    rejected = AsyncMock()
+    rejected.send.side_effect = error(SendMessage(chat_id=1234, text="diagnostic"), "rejected")
+    with pytest.raises(error):
+        await bridge.deliver("42", rejected)
+    assert not await bridge.deliver("42", tg)
+    await bridge.exchange(incident_packet([(2, "incident.closed", "main_healthy", 1)], "up"))
+    assert not await bridge.deliver("42", tg)
+    assert not tg.sends
+    assert (await bridge.db.one("SELECT COUNT(*) FROM vpn_events"))[0] == 2
+
+
+async def test_ambiguous_diagnostic_keeps_claim_without_retry(incident_bridge):
+    bridge = incident_bridge
+    tg = Telegram()
+    tg.unknown_send = True
+    await bridge.exchange(incident_packet([(1, "incident.opened", "route_unknown", 1)], "unknown"))
+    with pytest.raises(TimeoutError):
+        await bridge.deliver("42", tg)
+    tg.unknown_send = False
+    assert not await bridge.deliver("42", tg)
+    assert len(tg.sends) == 1
+    assert (await bridge.db.one("SELECT attempted FROM vpn_notices"))[0] == 1
+
+
+async def test_rate_limited_diagnostic_retries_if_still_active(incident_bridge):
+    from aiogram.exceptions import TelegramRetryAfter
+    from aiogram.methods import SendMessage
+
+    bridge = incident_bridge
+    tg = Telegram()
+    await bridge.exchange(incident_packet([(1, "incident.opened", "route_unknown", 1)], "unknown"))
+    rejected = AsyncMock()
+    rejected.send.side_effect = TelegramRetryAfter(
+        SendMessage(chat_id=1234, text="diagnostic"), "retry", 1
+    )
+    with pytest.raises(TelegramRetryAfter):
+        await bridge.deliver("42", rejected)
+    assert await bridge.deliver("42", tg)
+    assert not await bridge.deliver("42", tg)
+    assert len(tg.sends) == 1
+
+
+async def test_diagnostic_rate_limit_during_recovery_cancels_both(incident_bridge):
+    from aiogram.exceptions import TelegramRetryAfter
+    from aiogram.methods import SendMessage
+
+    bridge = incident_bridge
+    tg = Telegram()
+    await bridge.exchange(incident_packet([(1, "incident.opened", "route_unknown", 1)], "unknown"))
+
+    async def reject(owner, text, thread):
+        await bridge.exchange(incident_packet([(2, "incident.closed", "main_healthy", 1)], "up"))
+        raise TelegramRetryAfter(SendMessage(chat_id=int(owner), text=text), "retry", 1)
+
+    with pytest.raises(TelegramRetryAfter):
+        await bridge.deliver("42", AsyncMock(send=reject))
+    assert not await bridge.deliver("42", tg)
+    assert not tg.sends
+
+
+async def test_diagnostic_does_not_block_failure_in_unfinished_batch(incident_bridge):
+    bridge = incident_bridge
+    tg = Telegram()
+    events = [(1, "incident.opened", "route_unknown", 1)]
+    events.extend((i, "offer.revoked", "main_changed", i) for i in range(2, 20))
+    events.append((20, "incident.confirmed", "main_failed", 1))
+    await bridge.exchange(incident_packet(events, "up", head=21))
+    assert await bridge.deliver("42", tg)
+    assert "не прошёл проверку" in tg.sends[0][1]
+    assert not await bridge.deliver("42", tg)
+    closing = (21, "incident.closed", "main_healthy", 1)
+    await bridge.exchange(incident_packet([closing], "up"))
+    assert await bridge.deliver("42", tg)
+    assert "снова работает" in tg.sends[1][1]
+
+
+async def test_diagnostic_resumed_after_pause_has_no_unpaired_recovery(incident_bridge):
+    bridge = incident_bridge
+    tg = Telegram()
+    await bridge.exchange(incident_packet([(1, "incident.opened", "route_unknown", 1)], "unknown"))
+    async with bridge.db.transaction() as conn:
+        await conn.execute("UPDATE vpn_notices SET attempted=1")
+        await conn.execute("UPDATE vpn_preferences SET awaiting_snapshot=1,generation=2")
+    await bridge.exchange(incident_packet([(1, "incident.opened", "route_unknown", 1)], "unknown"))
+    await bridge.exchange(incident_packet([(2, "incident.closed", "main_healthy", 1)], "up"))
+    assert not await bridge.deliver("42", tg)
+    assert not tg.sends
+
+
+async def test_diagnostic_reconciles_legacy_queue_after_restart(incident_bridge):
+    bridge = incident_bridge
+    tg = Telegram()
+    await bridge.exchange(incident_packet([(1, "incident.opened", "route_unknown", 1)], "unknown"))
+    async with bridge.db.transaction() as conn:
+        await conn.execute("UPDATE vpn_notices SET text='Основной маршрут VPN не прошёл проверку.'")
+    restarted = VpnBridge(bridge.db, "stand", "x" * 32, bridge.clock)
+    assert await restarted.deliver("42", tg)
+    assert "Не удалось проверить" in tg.sends[0][1]
+    await restarted.exchange(incident_packet([(2, "incident.closed", "main_healthy", 1)], "up"))
+    assert await restarted.deliver("42", tg)
+    assert "подтверждена" in tg.sends[1][1]
+
+
+async def test_legacy_down_without_confirmation_keeps_diagnostic(incident_bridge):
+    bridge = incident_bridge
+    tg = Telegram()
+    opening = (1, "incident.opened", "router_unavailable", 1)
+    await bridge.exchange(incident_packet([opening], "down"))
+    assert await bridge.deliver("42", tg)
+    assert "данных" in tg.sends[0][1].lower()
+    assert "роутер недоступен" not in tg.sends[0][1].lower()
+
+
+async def test_waiting_diagnostic_delivered_when_history_catches_up(incident_bridge):
+    bridge = incident_bridge
+    tg = Telegram()
+    opening = (1, "incident.opened", "route_unknown", 1)
+    await bridge.exchange(incident_packet([opening], "unknown", head=2))
+    assert not await bridge.deliver("42", tg)
+    await bridge.exchange(incident_packet([(2, "offer.revoked", "main_changed", 2)], "unknown"))
+    assert await bridge.deliver("42", tg)
+    assert "Не удалось проверить" in tg.sends[0][1]
 
 
 async def test_offer_reuses_message_after_restart_and_old_callback_is_stale(tmp_path):

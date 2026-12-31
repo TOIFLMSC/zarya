@@ -115,13 +115,25 @@ def private_owner(message: dict[str, Any], sender: dict[str, Any], owner: str) -
     )
 
 
-def event_text(e: Event) -> str | None:
+DIAGNOSTICS = {
+    "route_unknown": "Не удалось проверить основной маршрут VPN.",
+    "router_unavailable": "Недостаточно данных о роутере для проверки основного маршрута VPN.",
+}
+
+
+def event_text(e: Event, *, diagnostic_recovery: bool = False) -> str | None:
+    failure = "Основной маршрут VPN не прошёл проверку."
     titles = {
-        "incident.opened": "Основной маршрут VPN не прошёл проверку.",
-        "incident.closed": "VPN снова работает.",
+        "incident.opened": DIAGNOSTICS.get(e.reason, failure),
+        "incident.closed": (
+            "Доступность основного маршрута VPN подтверждена."
+            if diagnostic_recovery else "VPN снова работает."
+        ),
         "incident.exhausted": "Подходящих резервных серверов пока нет.",
         "switch.finished": "Проверила результат переключения VPN.",
     }
+    if e.kind == "incident.confirmed" and e.reason == "main_failed":
+        titles[e.kind] = failure
     title = titles.get(e.kind)
     if title is None:
         return None
@@ -581,36 +593,116 @@ class VpnBridge:
             if owner != await owner_id(conn):
                 return False
             prefs = await preferences(conn)
-            item = await one(
-                conn,
-                "SELECT key,text FROM vpn_notices "
-                "WHERE source=? AND owner=? AND (bot=? OR bot IS NULL) "
-                "AND attempted=0 AND (? OR key LIKE 'status:%') ORDER BY rowid LIMIT 1",
-                (self.source, owner, bot, prefs.enabled),
-            )
-            if item is None:
-                return False
-            rendered = Copy(item[1])
-            if prefs.enabled:
+            rowid = 0
+            while True:
+                item = await one(
+                    conn,
+                    "SELECT n.rowid,n.key,n.text,e.payload FROM vpn_notices n "
+                    "LEFT JOIN vpn_events e ON e.source=n.source AND n.key LIKE 'event:%' "
+                    "AND e.id=CAST(substr(n.key,7) AS INTEGER) "
+                    "WHERE n.source=? AND n.owner=? AND (n.bot=? OR n.bot IS NULL) "
+                    "AND n.attempted=0 AND (? OR n.key LIKE 'status:%') "
+                    "AND n.rowid>? ORDER BY n.rowid LIMIT 1",
+                    (self.source, owner, bot, prefs.enabled, rowid),
+                )
+                if item is None:
+                    return False
+                rowid, key, text, payload = item
+                diagnostic = False
+                if payload:
+                    event = Event.model_validate_json(payload)
+                    if event.kind in {"incident.opened", "incident.confirmed", "incident.closed"}:
+                        action = await self._incident_action(conn, owner, prefs, event)
+                        if action == "defer":
+                            continue
+                        if action == "cancel":
+                            await conn.execute(
+                                "DELETE FROM vpn_notices WHERE source=? AND key=? AND attempted=0",
+                                (self.source, key),
+                            )
+                            continue
+                        diagnostic = action == "diagnostic"
+                        text = event_text(event, diagnostic_recovery=diagnostic)
+                        assert text is not None
+                break
+            rendered = Copy(text)
+            if prefs.enabled and not diagnostic:
                 result = await self.copy.prepare(
-                    conn, prefs, f"notice:{self.source}:{item[0]}", owner, rendered
+                    conn, prefs, f"notice:{self.source}:{key}", owner, rendered
                 )
                 if result is None:
                     return False
                 rendered = result
             await conn.execute(
                 "UPDATE vpn_notices SET attempted=1 WHERE source=? AND key=?",
-                (self.source, item[0]),
+                (self.source, key),
             )
         try:
             await transport.send(owner, rendered.text, None)
+        except (TelegramForbiddenError, TelegramBadRequest):
+            if diagnostic:
+                # Telegram definitively rejected the warning. Keep the event, but
+                # remove the claim so its closure cannot imply a delivered warning.
+                async with self.db.transaction() as conn:
+                    await conn.execute(
+                        "DELETE FROM vpn_notices WHERE source=? AND key=? AND owner=?",
+                        (self.source, key, owner),
+                    )
+            raise
         except TelegramRetryAfter:
             async with self.db.transaction() as conn:
                 current = await preferences(conn)
                 if current.generation == prefs.generation:
                     await conn.execute(
                         "UPDATE vpn_notices SET attempted=0 WHERE source=? AND key=?",
-                        (self.source, item[0]),
+                        (self.source, key),
                     )
             raise
         return True
+
+    async def _incident_action(
+        self, conn: aiosqlite.Connection, owner: str, prefs: Preferences, event: Event
+    ) -> Literal["defer", "cancel", "diagnostic", "normal"]:
+        # Check at claim time, including after restart or a definite Telegram rejection.
+        # Only diagnostic warnings depend on the latest snapshot and history catch-up.
+        if event.kind == "incident.opened" and event.reason in DIAGNOSTICS:
+            resolved = await one(
+                conn,
+                "SELECT 1 FROM vpn_events WHERE source=? AND offer_id=? AND id>? "
+                "AND kind IN ('incident.closed','incident.confirmed') LIMIT 1",
+                (self.source, event.offer_id, event.id),
+            )
+            if resolved:
+                return "cancel"
+            state = await one(
+                conn, "SELECT ack,snapshot FROM vpn_state WHERE source=? AND owner=?",
+                (self.source, owner),
+            )
+            if state:
+                snapshot = Snapshot.model_validate_json(state[1])
+                if state[0] < snapshot.event_head or snapshot.health == "up":
+                    return "defer"
+            return "diagnostic"
+        if event.kind in {"incident.closed", "incident.confirmed"}:
+            previous = await one(
+                conn,
+                "SELECT e.payload,n.attempted FROM vpn_events e "
+                "LEFT JOIN vpn_notices n ON n.source=e.source AND n.owner=? "
+                "AND n.key='event:'||e.id "
+                "WHERE e.source=? AND e.offer_id=? AND e.id<? "
+                "AND e.kind IN ('incident.opened','incident.confirmed') ORDER BY e.id DESC LIMIT 1",
+                (owner, self.source, event.offer_id, event.id),
+            )
+            if previous:
+                opening = Event.model_validate_json(previous[0])
+                diagnostic = opening.kind == "incident.opened" and opening.reason in DIAGNOSTICS
+                if event.kind == "incident.confirmed":
+                    return "normal" if diagnostic else "cancel"
+                if diagnostic:
+                    suppressed = prefs.suppress_source == self.source and (
+                        opening.id <= prefs.suppress_through
+                    )
+                    if suppressed or not previous[1]:
+                        return "cancel"
+                    return "diagnostic"
+        return "normal"
